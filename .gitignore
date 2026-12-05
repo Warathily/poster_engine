@@ -1,0 +1,16 @@
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Large datasets, third-party repos, generated outputs, and zip archives
+poster_dataset_download_kit/dataset/
+poster_dataset_download_kit/*.zip
+third_party/
+outputs/
+archives/
+*.zip
+*.log
+.DS_Store
+Thumbs.db

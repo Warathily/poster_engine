@@ -1,0 +1,1260 @@
+"""Module 5 (V2): Poster Lab — Interactive Multi-Mode 2.5D Parallax & Diagnostics Lab.
+
+Incrementally extends V1/V1.5 without removing any existing functionality:
+- Mode 1 (`auto` / `ldi_depth_layers`): V2 Text-First + LDI/SLIDE Depth-Aware Variable Multi-Layer
+  (2–5 RGBA layers, narrow-band disocclusion inpainting, per-layer 16-bit DepthFlow relief,
+   rigid decontaminated typography).
+- Mode 2 (`text_first_3layer`): V2 Text-First BiRefNet 3-Layer Rigid Stack (clean depth & subject
+  computed strictly on `text_free_scene_rgb`, zero title leakage).
+- Mode 3 (`single_pom`): Retained Single-Layer 16-bit DepthFlow 2-Stage POM baseline.
+- Diagnostics Sub-Tab: Visualizes `text_free_scene`, the 3 separated text masks (`OCR Region`,
+  `Text Alpha`, `Text Removal`), Zero-Parallax Recomposition, 5x Pixel Error Heatmap, MAE/SSIM/PSNR,
+  and non-mask immutability audit (`non_mask_max_diff == 0`).
+- Tab 2: Expanded side-by-side comparison (Raw POM / Refined POM / V1 Legacy 3-Layer /
+  V2 Text-First 3-Layer / V2 LDI Depth-Aware).
+- Tab 3: Retained See-through (SIGGRAPH 2026) Anime Multi-Layer PSD Lab.
+- Tab 4: Retained 30-Poster Dataset Integrity Overview.
+"""
+
+from __future__ import annotations
+
+import zipfile
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Optional
+
+import gradio as gr
+import numpy as np
+
+from poster_engine.config import (
+    DepthConfig,
+    DepthPostprocessConfig,
+    OCRConfig,
+    ParallaxConfig,
+    PipelineConfig,
+    default_outputs_root,
+)
+from poster_engine.dataset import PosterDataset, PosterRecord
+from poster_engine.lab.multilayer_webgl import build_multilayer_webgl_html
+from poster_engine.lab.webgl_viewer import build_webgl_parallax_html
+from poster_engine.layers import (
+    DEFAULT_SEETHROUGH_ROOT,
+    LDIDepthLayeredReconstructor,
+    ModeDecision,
+    MultiLayerStack,
+    PosterBackgroundInpainter,
+    PosterMultiLayerReconstructor,
+    QwenImageLayeredAdapter,
+    RecompositionDiagnostics,
+    TextSeparationResult,
+    discover_local_seethrough_psds,
+    evaluate_zero_parallax_recomposition,
+    load_seethrough_psd,
+    run_seethrough_subprocess,
+    select_render_mode,
+    separate_text_first,
+)
+from poster_engine.pipeline import PipelineOutput, PosterIntelligencePipeline
+from poster_engine.postprocess import refine_poster_depth, render_parallax_view
+
+
+def _rgba_on_checkerboard(rgba: np.ndarray, tile: int = 16) -> np.ndarray:
+    """Composite an RGBA layer onto a dark studio checkerboard for clear UI inspection."""
+    h, w = rgba.shape[:2]
+    yy, xx = np.indices((h, w))
+    grid = (((yy // tile) + (xx // tile)) % 2).astype(np.float32)
+    bg = np.where(grid[:, :, None] > 0.5, 42.0, 26.0)
+    bg_rgb = np.repeat(bg, 3, axis=2)
+    a = rgba[:, :, 3:4].astype(np.float32) / 255.0
+    comp = rgba[:, :, :3].astype(np.float32) * a + bg_rgb * (1.0 - a)
+    return np.clip(np.rint(comp), 0, 255).astype(np.uint8)
+
+
+def _gray_to_rgb(mask_u8: np.ndarray) -> np.ndarray:
+    return np.stack([mask_u8, mask_u8, mask_u8], axis=-1)
+
+
+class PosterLabController:
+    def __init__(self, dataset_dir: Optional[Path] = None) -> None:
+        self.dataset = PosterDataset(dataset_dir=dataset_dir)
+        self.pipeline = PosterIntelligencePipeline()
+        self.reconstructor = PosterMultiLayerReconstructor()
+        self.ldi_reconstructor = LDIDepthLayeredReconstructor()
+        self.qwen_report = QwenImageLayeredAdapter().check_hardware_support()
+
+        self._text_sep_cache: dict[tuple, TextSeparationResult] = {}
+        self._tf_depth_cache: dict[tuple, np.ndarray] = {}
+        self._layer_cache: dict[tuple, MultiLayerStack] = {}
+
+        self._last_output: Optional[PipelineOutput] = None
+        self._last_cfg: Optional[PipelineConfig] = None
+        self._last_stack: Optional[MultiLayerStack] = None
+        self._last_text_sep: Optional[TextSeparationResult] = None
+        self._last_diag: Optional[RecompositionDiagnostics] = None
+        self._last_mode_decision: Optional[ModeDecision] = None
+        self._last_render_mode: str = "ldi_depth_layers"
+        self._last_seethrough_stack: Optional[MultiLayerStack] = None
+
+    def dataset_choices(self, category: str = "ALL") -> list[tuple[str, str]]:
+        recs = self.dataset.valid_records
+        if category and category != "ALL":
+            recs = [r for r in recs if r.category == category]
+        return [(r.display_label, r.asset_id) for r in recs]
+
+    def seethrough_psd_choices(self) -> list[tuple[str, str]]:
+        psds = discover_local_seethrough_psds(DEFAULT_SEETHROUGH_ROOT)
+        return [(f"{p.parent.name} / {p.name}", str(p)) for p in psds]
+
+    def _resolve_poster(
+        self, uploaded_path: Optional[str], selected_asset_id: Optional[str]
+    ) -> PosterRecord:
+        if uploaded_path:
+            p = Path(uploaded_path)
+            if p.is_file():
+                rec = PosterDataset.inspect_image(p)
+                if not rec.valid:
+                    raise gr.Error(f"上传图片无法解码: {rec.error}")
+                return rec
+        if selected_asset_id:
+            rec = self.dataset.get_by_asset_id(selected_asset_id)
+            if rec is not None and rec.valid:
+                return rec
+        if self.dataset.valid_records:
+            return self.dataset.valid_records[0]
+        raise gr.Error("请上传一张海报或选择测试集中的有效海报。")
+
+    @staticmethod
+    def _build_config(
+        model_key: str,
+        device: str,
+        ocr_enabled: bool,
+        ocr_preset: str,
+        enable_clip: bool,
+        enable_smooth: bool,
+        enable_contour: bool,
+        enable_text_prot: bool,
+        text_strategy: str,
+        enable_soft_blend: bool,
+        force_flat: bool,
+        depth_strength: float,
+        max_shift_ratio: float,
+        yaw_deg: float,
+        pitch_deg: float,
+    ) -> PipelineConfig:
+        return PipelineConfig(
+            depth=DepthConfig(model_key=model_key, device=device),  # type: ignore[arg-type]
+            ocr=OCRConfig(enabled=ocr_enabled, ocr_preset=ocr_preset),  # type: ignore[arg-type]
+            postprocess=DepthPostprocessConfig(
+                enable_percentile_clip=enable_clip,
+                enable_edge_aware_smooth=enable_smooth,
+                enable_subject_contour_preserve=enable_contour,
+                enable_text_protection=enable_text_prot,
+                text_strategy=text_strategy,  # type: ignore[arg-type]
+                enable_soft_mask_blend=enable_soft_blend,
+                depth_strength=float(depth_strength),
+                max_parallax_shift_ratio=float(max_shift_ratio),
+                force_flat_fallback=force_flat,
+            ),
+            parallax=ParallaxConfig(
+                yaw_deg=float(yaw_deg),
+                pitch_deg=float(pitch_deg),
+                max_shift_ratio=float(max_shift_ratio),
+                depth_strength=1.0,
+            ),
+            save_multi_angle_preview=False,
+        )
+
+    @staticmethod
+    def _format_ocr_rows(out: PipelineOutput) -> list[list[Any]]:
+        rows: list[list[Any]] = []
+        for b in out.ocr_result.boxes:
+            rows.append(
+                [
+                    b["index"],
+                    b["text"],
+                    b["score"],
+                    "OK" if b["recognition_ok"] else (b["failure_stage"] or "REC_FAIL"),
+                    "YES" if b["protected"] else "NO",
+                    b["bbox_xyxy"],
+                ]
+            )
+        return rows
+
+    @staticmethod
+    def _format_layer_rows(stack: MultiLayerStack) -> list[list[Any]]:
+        rows: list[list[Any]] = []
+        for i, lyr in enumerate(stack.layers):
+            cov = float(np.mean(lyr.rgba[:, :, 3] > 20)) * 100.0
+            if lyr.is_background:
+                kind = "Background (深度图)" if lyr.depth_map_01 is not None else "Background"
+            elif lyr.is_rigid:
+                kind = "Rigid Protection (刚性)"
+            elif lyr.depth_map_01 is not None:
+                kind = "Spatial + 独立深度"
+            else:
+                kind = "Foreground"
+            rows.append([i, lyr.name, round(float(lyr.closeness), 3), kind, f"{cov:.1f}%"])
+        return rows
+
+    def _get_or_build_text_sep(
+        self,
+        out: PipelineOutput,
+        enable_text: bool,
+        inpaint_backend: str,
+        device: str,
+    ) -> TextSeparationResult:
+        key = (
+            out.poster.sha256,
+            bool(enable_text),
+            inpaint_backend,
+            device,
+            len(out.ocr_result.boxes),
+        )
+        if key in self._text_sep_cache:
+            return self._text_sep_cache[key]
+        h, w = out.image_rgb.shape[:2]
+        if not enable_text or not out.ocr_result.boxes:
+            zeros_u8 = np.zeros((h, w), dtype=np.uint8)
+            sep = TextSeparationResult(
+                ocr_region_mask=zeros_u8,
+                text_alpha_mask=np.zeros((h, w), dtype=np.float32),
+                text_removal_mask=zeros_u8.copy(),
+                text_free_scene_rgb=out.image_rgb.copy(),
+                text_rgba=np.zeros((h, w, 4), dtype=np.uint8),
+                has_text=False,
+                metadata={"total_ms": 0.0, "has_text": False, "inpaint_meta": {"non_mask_max_diff": 0}},
+            )
+        else:
+            self.pipeline.unload_models()
+            sep = separate_text_first(
+                out.image_rgb,
+                out.ocr_result.boxes,
+                inpaint_backend=inpaint_backend,  # type: ignore[arg-type]
+                device=device,
+                use_neural_text_matter=True,
+            )
+        self._text_sep_cache[key] = sep
+        return sep
+
+    def _get_or_build_text_free_depth(
+        self,
+        out: PipelineOutput,
+        text_sep: TextSeparationResult,
+        cfg: PipelineConfig,
+    ) -> np.ndarray:
+        if not text_sep.has_text:
+            return out.refinement_result.refined_closeness
+        key = (
+            out.poster.sha256,
+            cfg.depth.model_key,
+            cfg.depth.da3_process_res,
+            cfg.depth.device,
+            int(np.sum(text_sep.text_removal_mask > 0)),
+        )
+        if key in self._tf_depth_cache:
+            return self._tf_depth_cache[key]
+        d_res = self.pipeline.depth_manager.predict(text_sep.text_free_scene_rgb, cfg.depth)
+        ref = refine_poster_depth(
+            d_res.raw_depth,
+            d_res.near_is_larger,
+            text_sep.text_free_scene_rgb,
+            DepthPostprocessConfig(
+                enable_percentile_clip=cfg.postprocess.enable_percentile_clip,
+                enable_edge_aware_smooth=cfg.postprocess.enable_edge_aware_smooth,
+                enable_subject_contour_preserve=cfg.postprocess.enable_subject_contour_preserve,
+                enable_text_protection=False,
+                depth_strength=1.0,
+            ),
+        )
+        self._tf_depth_cache[key] = ref.refined_closeness
+        return ref.refined_closeness
+
+    def _get_or_build_stack(
+        self,
+        out: PipelineOutput,
+        cfg: PipelineConfig,
+        mode: str,
+        enable_subject: bool,
+        enable_text: bool,
+        inpaint_backend: str,
+        device: str,
+        max_shift_ratio: float,
+        requested_ldi_layers: int = 0,
+    ) -> tuple[MultiLayerStack, Optional[TextSeparationResult]]:
+        key = (
+            out.poster.sha256,
+            out.depth_result.model_key,
+            mode,
+            bool(enable_subject),
+            bool(enable_text),
+            inpaint_backend,
+            device,
+            round(float(max_shift_ratio), 3),
+            int(requested_ldi_layers),
+        )
+        text_sep: Optional[TextSeparationResult] = None
+        if mode in ("ldi_depth_layers", "text_first_3layer"):
+            text_sep = self._get_or_build_text_sep(out, enable_text, inpaint_backend, device)
+        if key in self._layer_cache:
+            return self._layer_cache[key], text_sep
+
+        if mode == "legacy_3layer":
+            self.pipeline.unload_models()
+            stack = self.reconstructor.build_3layer_stack(
+                out.image_rgb,
+                out.refinement_result.refined_closeness,
+                out.ocr_result.boxes,
+                enable_subject_layer=enable_subject,
+                enable_text_layer=enable_text,
+                inpaint_backend=inpaint_backend,  # type: ignore[arg-type]
+                device=device,
+                source_path=str(out.poster.path),
+            )
+        elif mode == "text_first_3layer":
+            assert text_sep is not None
+            tf_depth = self._get_or_build_text_free_depth(out, text_sep, cfg)
+            self.pipeline.unload_models()
+            stack = self.reconstructor.build_text_first_3layer_stack(
+                out.image_rgb,
+                tf_depth,
+                out.ocr_result.boxes,
+                text_sep=text_sep,
+                enable_subject_layer=enable_subject,
+                enable_text_layer=enable_text,
+                inpaint_backend=inpaint_backend,  # type: ignore[arg-type]
+                device=device,
+                source_path=str(out.poster.path),
+            )
+        else:
+            # ldi_depth_layers
+            assert text_sep is not None
+            tf_depth = self._get_or_build_text_free_depth(out, text_sep, cfg)
+            self.pipeline.unload_models()
+            req_k = None if int(requested_ldi_layers) <= 0 else int(requested_ldi_layers)
+            stack = self.ldi_reconstructor.build_ldi_stack(
+                out.image_rgb,
+                tf_depth,
+                out.ocr_result.boxes,
+                text_sep=text_sep,
+                enable_text_layer=enable_text,
+                max_shift_ratio=max_shift_ratio,
+                requested_spatial_layers=req_k,
+                inpaint_backend=inpaint_backend,  # type: ignore[arg-type]
+                device=device,
+                source_path=str(out.poster.path),
+            )
+
+        self._layer_cache[key] = stack
+        return stack, text_sep
+
+    def _format_metrics_md(
+        self,
+        out: PipelineOutput,
+        stack: Optional[MultiLayerStack] = None,
+        diag: Optional[RecompositionDiagnostics] = None,
+        decision: Optional[ModeDecision] = None,
+    ) -> str:
+        t = out.processing_report["timings_ms"]
+        d = out.depth_result.metadata_dict()
+        o = out.ocr_result.summary_dict()
+        rdiag = out.refinement_result.diagnostics
+        tb = rdiag.get("text_stats_before", {})
+        ta = rdiag.get("text_stats_after", {})
+        warns = out.processing_report.get("warnings", [])
+        warn_md = "\n".join(f"- ⚠️ {w}" for w in warns) if warns else "- 无警告"
+
+        v2_md = ""
+        if decision is not None:
+            v2_md += (
+                f"\n#### V2 多模式路由决策\n"
+                f"- **请求模式**：`{decision.requested_mode}` → **实际执行**：`{decision.selected_mode}`（原因：`{decision.reason}`）\n"
+            )
+        if stack is not None:
+            v2_md += (
+                f"\n#### 多图层分解指标 (`{stack.source_type}`)\n"
+                f"- **构层耗时**：`{stack.metadata.get('total_layer_build_ms', 0)} ms` | **总图层数**：`{len(stack.layers)}`\n"
+                f"- **局部补全面积占比**：`{float(stack.metadata.get('inpaint_hole_ratio', 0.0) or 0.0)*100:.2f}%`\n"
+            )
+            if stack.metadata.get("strata_meta"):
+                sm = stack.metadata["strata_meta"]
+                v2_md += (
+                    f"- **LDI 空间分层**：`{sm.get('spatial_layer_count')}` 空间层 "
+                    f"（阈值 `{sm.get('thresholds', [])}`，依据 `{sm.get('reason')}`）\n"
+                )
+        if diag is not None:
+            m = diag.metrics
+            v2_md += (
+                f"\n#### 零视差重合成诊断 (Zero-Parallax Audit)\n"
+                f"- **PSNR**：`{m['psnr_db']} dB` | **SSIM**：`{m['ssim']}` | **全局 MAE**：`{m['mae']}` | **P99 误差**：`{m['p99_pixel_error']}`\n"
+                f"- **文字区 MAE**：`{m['text_region_mae']}` | **文字笔画 MAE**：`{m['text_stroke_mae']}` | **非文字区 MAE**：`{m['non_text_mae']}`\n"
+                f"- **非遮罩像素最大改动 (`non_mask_max_diff`)**：`{m['non_mask_max_diff']}`（零篡改验证：`{'PASS ✅' if m['non_mask_immutable'] else 'FAIL ❌'}`）\n"
+            )
+
+        q = self.qwen_report
+        qwen_md = (
+            f"\n#### 开源实验模型硬件自检 (`Qwen-Image-Layered`)\n"
+            f"- **状态**：`{q.status}` — {q.reason}\n"
+        )
+
+        return (
+            f"### 解析指标实测报告 (`{out.poster.asset_id}`)\n"
+            f"- **分辨率**：`{out.poster.width}×{out.poster.height}` ({out.poster.image_format}, SHA-256: `{out.poster.sha256[:12]}...`)\n"
+            f"- **深度模型**：`{d['model_key']}` (`{d['model_id']}`) | 设备：`{d['device_used']}` | 类型：`{d['depth_type']}` (`near_is_larger={d['near_is_larger']}`)\n"
+            f"- **基础耗时**：深度推理 `{t['depth_inference_ms']} ms` | OCR `{t['ocr_inference_ms']} ms` | 后处理 `{t['refinement_ms']} ms`\n"
+            f"- **深度峰值显存**：`{d['peak_vram_mb']} MB`\n"
+            f"- **OCR 统计**：检出 `{o['detected_boxes']}` 框（成功识别 `{o['recognized_boxes']}` / 识别失败或低置信 `{o['recognition_failed_boxes']}`），区域覆盖率 `{o['text_coverage_ratio']*100:.2f}%`\n"
+            f"- **单层文字深度保护**：文字区深度标准差 `{tb.get('mean_component_depth_std', 0):.4f}` → `{ta.get('mean_component_depth_std', 0):.4f}`（降幅 **{rdiag.get('text_depth_std_reduction_pct', 0)}%**）\n"
+            f"- **平面降级**：`{out.refinement_result.fallback_to_flat}` ({out.refinement_result.fallback_reason or 'normal'})"
+            f"{v2_md}{qwen_md}\n"
+            f"\n#### 诊断与提醒\n{warn_md}"
+        )
+
+    def run_single(
+        self,
+        uploaded_path: Optional[str],
+        selected_asset_id: Optional[str],
+        render_mode: str,
+        ldi_layer_count: int,
+        inpaint_backend: str,
+        enable_subject_layer: bool,
+        enable_text_layer: bool,
+        model_key: str,
+        device: str,
+        ocr_enabled: bool,
+        ocr_preset: str,
+        enable_clip: bool,
+        enable_smooth: bool,
+        enable_contour: bool,
+        enable_text_prot: bool,
+        text_strategy: str,
+        enable_soft_blend: bool,
+        force_flat: bool,
+        depth_strength: float,
+        max_shift_ratio: float,
+        yaw_deg: float,
+        pitch_deg: float,
+    ):
+        poster = self._resolve_poster(uploaded_path, selected_asset_id)
+        cfg = self._build_config(
+            model_key,
+            device,
+            ocr_enabled,
+            ocr_preset,
+            enable_clip,
+            enable_smooth,
+            enable_contour,
+            enable_text_prot,
+            text_strategy,
+            enable_soft_blend,
+            force_flat,
+            depth_strength,
+            max_shift_ratio,
+            yaw_deg,
+            pitch_deg,
+        )
+        out = self.pipeline.process_poster(poster, cfg, export_dir=None, use_cache=True, preview_max_dim=960)
+        self._last_output = out
+        self._last_cfg = cfg
+
+        stack: Optional[MultiLayerStack] = None
+        text_sep: Optional[TextSeparationResult] = None
+        diag: Optional[RecompositionDiagnostics] = None
+        decision: Optional[ModeDecision] = None
+
+        use_text = bool(enable_text_layer and ocr_enabled)
+
+        if render_mode == "single_pom" or out.refinement_result.fallback_to_flat:
+            decision = select_render_mode(
+                "single_pom",
+                depth_closeness=out.refinement_result.refined_closeness,
+                fallback_to_flat=out.refinement_result.fallback_to_flat,
+                has_text=use_text and bool(out.ocr_result.boxes),
+            )
+        elif render_mode == "auto":
+            # Build LDI stack first (fast narrow-band inpaint), inspect real depth structure & diagnostics
+            ldi_stack, text_sep = self._get_or_build_stack(
+                out,
+                cfg,
+                "ldi_depth_layers",
+                enable_subject_layer,
+                use_text,
+                inpaint_backend,
+                device,
+                max_shift_ratio,
+                requested_ldi_layers=ldi_layer_count,
+            )
+            tf_depth = self._get_or_build_text_free_depth(out, text_sep, cfg) if text_sep else out.refinement_result.refined_closeness
+            ldi_diag = evaluate_zero_parallax_recomposition(
+                out.image_rgb,
+                ldi_stack,
+                ocr_region_mask=text_sep.ocr_region_mask if text_sep else None,
+                text_alpha_mask=text_sep.text_alpha_mask if text_sep else None,
+                text_removal_mask=text_sep.text_removal_mask if text_sep else None,
+                text_free_scene_rgb=text_sep.text_free_scene_rgb if text_sep else None,
+            )
+            decision = select_render_mode(
+                "auto",
+                depth_closeness=tf_depth,
+                fallback_to_flat=out.refinement_result.fallback_to_flat,
+                ldi_diag=ldi_diag.metrics,
+                ldi_spatial_layers=int(ldi_stack.metadata.get("spatial_layer_count", 1)),
+                has_text=bool(text_sep and text_sep.has_text),
+            )
+            if decision.selected_mode == "ldi_depth_layers":
+                stack = ldi_stack
+                diag = ldi_diag
+            elif decision.selected_mode == "text_first_3layer":
+                stack, text_sep = self._get_or_build_stack(
+                    out, cfg, "text_first_3layer", enable_subject_layer, use_text, inpaint_backend, device, max_shift_ratio
+                )
+        else:
+            # Explicit `ldi_depth_layers` or `text_first_3layer`
+            stack, text_sep = self._get_or_build_stack(
+                out,
+                cfg,
+                render_mode,
+                enable_subject_layer,
+                use_text,
+                inpaint_backend,
+                device,
+                max_shift_ratio,
+                requested_ldi_layers=ldi_layer_count,
+            )
+            decision = select_render_mode(
+                render_mode,  # type: ignore[arg-type]
+                depth_closeness=out.refinement_result.refined_closeness,
+                fallback_to_flat=out.refinement_result.fallback_to_flat,
+                ldi_spatial_layers=int(stack.metadata.get("spatial_layer_count", len(stack.layers))),
+                has_text=bool(text_sep and text_sep.has_text),
+            )
+
+        if stack is not None and diag is None:
+            diag = evaluate_zero_parallax_recomposition(
+                out.image_rgb,
+                stack,
+                ocr_region_mask=text_sep.ocr_region_mask if text_sep else None,
+                text_alpha_mask=text_sep.text_alpha_mask if text_sep else None,
+                text_removal_mask=text_sep.text_removal_mask if text_sep else None,
+                text_free_scene_rgb=text_sep.text_free_scene_rgb if text_sep else None,
+            )
+
+        self._last_stack = stack
+        self._last_text_sep = text_sep
+        self._last_diag = diag
+        self._last_mode_decision = decision
+        self._last_render_mode = decision.selected_mode if decision else render_mode
+
+        gallery_items: list[tuple[np.ndarray, str]] = []
+        layer_rows: list[list[Any]] = []
+        if stack is not None:
+            webgl_html = build_multilayer_webgl_html(
+                stack,
+                yaw_deg=yaw_deg,
+                pitch_deg=pitch_deg,
+                depth_strength=depth_strength,
+                max_shift_ratio=max_shift_ratio,
+                title=f"{poster.asset_id} — {stack.source_type}",
+                subtitle=f"{model_key} · {len(stack.layers)} layers · PSNR={diag.metrics['psnr_db'] if diag else '-'} dB",
+            )
+            layer_rows = self._format_layer_rows(stack)
+            for idx, lyr in enumerate(stack.layers):
+                vis = lyr.rgba[:, :, :3] if lyr.is_background else _rgba_on_checkerboard(lyr.rgba)
+                tag = "Rigid" if lyr.is_rigid else ("DepthMap" if lyr.depth_map_01 is not None else "Alpha")
+                gallery_items.append((vis, f"L{idx}: {lyr.name} (z={lyr.closeness:.2f}, {tag})"))
+        else:
+            webgl_html = build_webgl_parallax_html(
+                out.image_rgb,
+                out.refinement_result.refined_closeness,
+                yaw_deg=yaw_deg,
+                pitch_deg=pitch_deg,
+                depth_strength=1.0,
+                max_shift_ratio=max_shift_ratio,
+                title=f"{poster.asset_id} — {model_key} (单层 DepthFlow POM)",
+                subtitle=f"text_prot={'ON' if enable_text_prot else 'OFF'} | strategy={text_strategy}",
+                fallback_notice=out.refinement_result.fallback_reason if out.refinement_result.fallback_to_flat else None,
+            )
+
+        # V2 Text-First & Zero-Parallax Diagnostics visual outputs
+        tfs_vis = text_sep.text_free_scene_rgb if text_sep is not None else out.image_rgb
+        ocr_reg_vis = _gray_to_rgb(text_sep.ocr_region_mask) if text_sep is not None else _gray_to_rgb(out.ocr_result.hard_mask)
+        txt_alpha_vis = (
+            _gray_to_rgb(np.clip(np.rint(text_sep.text_alpha_mask * 255.0), 0, 255).astype(np.uint8))
+            if text_sep is not None
+            else None
+        )
+        txt_rem_vis = _gray_to_rgb(text_sep.text_removal_mask) if text_sep is not None else None
+        recomp_vis = diag.recomposed_rgb if diag is not None else out.image_rgb
+        err_heat_vis = diag.error_heatmap_rgb if diag is not None else None
+        txt_rgba_vis = _rgba_on_checkerboard(text_sep.text_rgba) if (text_sep is not None and text_sep.has_text) else None
+
+        diag_md = ""
+        if diag is not None:
+            m = diag.metrics
+            diag_md = (
+                f"**零视差重合成实测**：`PSNR = {m['psnr_db']} dB` | `SSIM = {m['ssim']}` | "
+                f"`全局 MAE = {m['mae']}` | `文字区 MAE = {m['text_region_mae']}` | "
+                f"`笔画 MAE = {m['text_stroke_mae']}` | `非文字 MAE = {m['non_text_mae']}` | "
+                f"`非遮罩最大改动 = {m['non_mask_max_diff']}` ({'零篡改 ✅' if m['non_mask_immutable'] else '异常 ❌'})"
+            )
+        else:
+            diag_md = "当前为单层 POM 模式（未拆解多图层）。切换至 LDI 或文字优先模式可查看零视差重合成误差与三类独立文字遮罩。"
+
+        cur_view = out.parallax_views.get("current")
+        rendered_view = cur_view if cur_view is not None else out.image_rgb
+        mask_rgb = _gray_to_rgb(out.ocr_result.soft_mask)
+
+        return (
+            webgl_html,
+            gallery_items,
+            layer_rows,
+            tfs_vis,
+            ocr_reg_vis,
+            txt_alpha_vis,
+            txt_rem_vis,
+            recomp_vis,
+            err_heat_vis,
+            txt_rgba_vis,
+            diag_md,
+            rendered_view,
+            out.image_rgb,
+            out.depth_result.raw_visualization(),
+            out.refinement_result.refined_visualization(),
+            out.ocr_result.visualization,
+            mask_rgb,
+            self._format_ocr_rows(out),
+            self._format_metrics_md(out, stack, diag, decision),
+        )
+
+    def rerender_angle(self, yaw_deg: float, pitch_deg: float, depth_strength: float, max_shift_ratio: float):
+        if self._last_output is None:
+            return None, ""
+        out = self._last_output
+        p_cfg = ParallaxConfig(
+            yaw_deg=float(yaw_deg),
+            pitch_deg=float(pitch_deg),
+            max_shift_ratio=float(max_shift_ratio),
+            depth_strength=1.0,
+        )
+        view = render_parallax_view(
+            out.image_rgb,
+            out.refinement_result.refined_closeness,
+            p_cfg,
+            preview_max_dim=960,
+        )
+        if self._last_stack is not None:
+            webgl_html = build_multilayer_webgl_html(
+                self._last_stack,
+                yaw_deg=yaw_deg,
+                pitch_deg=pitch_deg,
+                depth_strength=depth_strength,
+                max_shift_ratio=max_shift_ratio,
+                title=f"{out.poster.asset_id} — {self._last_stack.source_type}",
+            )
+        else:
+            webgl_html = build_webgl_parallax_html(
+                out.image_rgb,
+                out.refinement_result.refined_closeness,
+                yaw_deg=yaw_deg,
+                pitch_deg=pitch_deg,
+                depth_strength=1.0,
+                max_shift_ratio=max_shift_ratio,
+                title=f"{out.poster.asset_id} — {out.depth_result.model_key}",
+                fallback_notice=out.refinement_result.fallback_reason if out.refinement_result.fallback_to_flat else None,
+            )
+        return view, webgl_html
+
+    def export_current_bundle(self):
+        if self._last_output is None or self._last_cfg is None:
+            raise gr.Error("请先点击「运行海报解析」，再导出标准化资源包。")
+        out_prev = self._last_output
+        cfg = self._last_cfg
+        cfg.save_multi_angle_preview = True
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        mode_tag = self._last_stack.source_type if self._last_stack is not None else ("prot" if cfg.postprocess.enable_text_protection else "raw")
+        tag = f"{cfg.depth.model_key}_{mode_tag}_{ts}"
+        bundle_dir = default_outputs_root() / "assets" / out_prev.poster.asset_id / tag
+        out = self.pipeline.process_poster(
+            out_prev.poster,
+            cfg,
+            export_dir=bundle_dir,
+            use_cache=True,
+            preview_max_dim=960,
+            layer_stack=self._last_stack,
+            text_separation=self._last_text_sep,
+            recomposition_diagnostics=self._last_diag,
+        )
+        zip_path = bundle_dir.parent / f"{out_prev.poster.asset_id}_{tag}.zip"
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
+            for p in sorted(bundle_dir.rglob("*")):
+                if p.is_file():
+                    z.write(p, p.relative_to(bundle_dir).as_posix())
+        return (
+            f"已按资源协议 v1.0.0（含 V2 多图层/独立深度图/三类文字遮罩/误差热力图扩展）导出至：`{bundle_dir}`（共 {len(out.exported_files or {})} 项文件）",
+            str(zip_path),
+        )
+
+    def run_compare(
+        self,
+        uploaded_path: Optional[str],
+        selected_asset_id: Optional[str],
+        preset_left: str,
+        preset_right: str,
+        yaw_deg: float,
+        pitch_deg: float,
+        max_shift_ratio: float,
+        device: str,
+    ):
+        poster = self._resolve_poster(uploaded_path, selected_asset_id)
+
+        def run_preset(preset: str):
+            model = "da3_small" if "DA3" in preset else "da2_small"
+            refined = ("Raw" not in preset)
+            cfg = PipelineConfig(
+                depth=DepthConfig(model_key=model, device=device),  # type: ignore[arg-type]
+                ocr=OCRConfig(enabled=True, ocr_preset="ppocr_v6_det_v5_rec"),
+                postprocess=DepthPostprocessConfig(
+                    enable_percentile_clip=refined,
+                    enable_edge_aware_smooth=refined,
+                    enable_subject_contour_preserve=refined,
+                    enable_text_protection=refined,
+                    enable_soft_mask_blend=refined,
+                    max_parallax_shift_ratio=float(max_shift_ratio),
+                ),
+                parallax=ParallaxConfig(
+                    yaw_deg=float(yaw_deg),
+                    pitch_deg=float(pitch_deg),
+                    max_shift_ratio=float(max_shift_ratio),
+                ),
+                save_multi_angle_preview=False,
+            )
+            out = self.pipeline.process_poster(poster, cfg, use_cache=True, preview_max_dim=900)
+            diag_m: Optional[dict[str, Any]] = None
+            mode_label = "单层 DepthFlow POM"
+
+            if "LDI" in preset:
+                stack, tsep = self._get_or_build_stack(out, cfg, "ldi_depth_layers", True, True, "lama", device, max_shift_ratio)
+                diag = evaluate_zero_parallax_recomposition(
+                    out.image_rgb, stack,
+                    ocr_region_mask=tsep.ocr_region_mask if tsep else None,
+                    text_alpha_mask=tsep.text_alpha_mask if tsep else None,
+                    text_removal_mask=tsep.text_removal_mask if tsep else None,
+                    text_free_scene_rgb=tsep.text_free_scene_rgb if tsep else None,
+                )
+                diag_m = diag.metrics
+                mode_label = f"LDI 深度感知 ({len(stack.layers)} 层)"
+                html_view = build_multilayer_webgl_html(
+                    stack, yaw_deg=yaw_deg, pitch_deg=pitch_deg, max_shift_ratio=max_shift_ratio,
+                    title=preset, height_px=500, max_texture_dim=860,
+                )
+            elif "Text-First" in preset:
+                stack, tsep = self._get_or_build_stack(out, cfg, "text_first_3layer", True, True, "lama", device, max_shift_ratio)
+                diag = evaluate_zero_parallax_recomposition(
+                    out.image_rgb, stack,
+                    ocr_region_mask=tsep.ocr_region_mask if tsep else None,
+                    text_alpha_mask=tsep.text_alpha_mask if tsep else None,
+                    text_removal_mask=tsep.text_removal_mask if tsep else None,
+                    text_free_scene_rgb=tsep.text_free_scene_rgb if tsep else None,
+                )
+                diag_m = diag.metrics
+                mode_label = f"文字优先三层 ({len(stack.layers)} 层)"
+                html_view = build_multilayer_webgl_html(
+                    stack, yaw_deg=yaw_deg, pitch_deg=pitch_deg, max_shift_ratio=max_shift_ratio,
+                    title=preset, height_px=500, max_texture_dim=860,
+                )
+            elif "3-Layer" in preset:
+                stack, _ = self._get_or_build_stack(out, cfg, "legacy_3layer", True, True, "lama", device, max_shift_ratio)
+                diag = evaluate_zero_parallax_recomposition(out.image_rgb, stack, ocr_region_mask=out.ocr_result.hard_mask)
+                diag_m = diag.metrics
+                mode_label = f"V1 原始三层 ({len(stack.layers)} 层)"
+                html_view = build_multilayer_webgl_html(
+                    stack, yaw_deg=yaw_deg, pitch_deg=pitch_deg, max_shift_ratio=max_shift_ratio,
+                    title=preset, height_px=500, max_texture_dim=860,
+                )
+            else:
+                html_view = build_webgl_parallax_html(
+                    out.image_rgb, out.refinement_result.refined_closeness,
+                    yaw_deg=yaw_deg, pitch_deg=pitch_deg, max_shift_ratio=max_shift_ratio,
+                    title=preset, height_px=500, max_texture_dim=860,
+                )
+            return out, html_view, diag_m, mode_label
+
+        out_l, html_l, diag_l, lbl_l = run_preset(preset_left)
+        out_r, html_r, diag_r, lbl_r = run_preset(preset_right)
+
+        def _fmt_d(d: Optional[dict[str, Any]], k: str) -> str:
+            return f"`{d[k]}`" if d and k in d else "N/A"
+
+        md = (
+            f"### 对照摘要 (`{poster.asset_id}`)\n\n"
+            f"| 指标 | 左侧 (`{preset_left}`) | 右侧 (`{preset_right}`) |\n"
+            f"| --- | --- | --- |\n"
+            f"| 渲染机制 | `{lbl_l}` | `{lbl_r}` |\n"
+            f"| 零视差 PSNR (dB) ↑ | {_fmt_d(diag_l, 'psnr_db')} | {_fmt_d(diag_r, 'psnr_db')} |\n"
+            f"| 零视差 SSIM ↑ | {_fmt_d(diag_l, 'ssim')} | {_fmt_d(diag_r, 'ssim')} |\n"
+            f"| 全局 MAE ↓ | {_fmt_d(diag_l, 'mae')} | {_fmt_d(diag_r, 'mae')} |\n"
+            f"| 文字区 MAE ↓ | {_fmt_d(diag_l, 'text_region_mae')} | {_fmt_d(diag_r, 'text_region_mae')} |\n"
+            f"| 深度推理耗时 | `{out_l.depth_result.inference_time_ms:.1f} ms` | `{out_r.depth_result.inference_time_ms:.1f} ms` |\n"
+        )
+        return (
+            html_l,
+            html_r,
+            out_l.refinement_result.refined_visualization(),
+            out_r.refinement_result.refined_visualization(),
+            out_l.parallax_views["current"],
+            out_r.parallax_views["current"],
+            md,
+        )
+
+    # ==================== Scheme 2: See-through PSD Tab ====================
+    def load_seethrough_preview(
+        self,
+        local_psd_path: Optional[str],
+        uploaded_psd_path: Optional[str],
+        uploaded_json_path: Optional[str],
+        trim_margin: bool,
+        add_backdrop: bool,
+        strength: float,
+        max_shift: float,
+    ):
+        target_psd = uploaded_psd_path or local_psd_path
+        if not target_psd or not Path(target_psd).is_file():
+            raise gr.Error("请选择本机已有的 See-through PSD 或上传一个分层 .psd 文件。")
+        json_p = Path(uploaded_json_path) if uploaded_json_path and Path(uploaded_json_path).is_file() else None
+        stack = load_seethrough_psd(
+            Path(target_psd),
+            json_path=json_p,
+            trim_transparent_margin=trim_margin,
+            add_dark_backdrop=add_backdrop,
+        )
+        self._last_seethrough_stack = stack
+        webgl_html = build_multilayer_webgl_html(
+            stack,
+            yaw_deg=6.0,
+            pitch_deg=0.0,
+            depth_strength=strength,
+            max_shift_ratio=max_shift,
+            title=f"See-through PSD — {Path(target_psd).name}",
+            subtitle=f"{len(stack.layers)} layers · depth_json={'YES' if stack.metadata.get('has_depth_json') else 'NO'}",
+            height_px=600,
+            max_texture_dim=960,
+            enable_bg_depth_warp=False,
+        )
+        comp = stack.composite_rgb()
+        status = (
+            f"### See-through 多层 PSD 已加载\n"
+            f"- **文件**：`{target_psd}`\n"
+            f"- **裁剪后画幅**：`{stack.canvas_width}×{stack.canvas_height}` | **图层总数**：`{len(stack.layers)}`\n"
+            f"- **深度元数据 JSON**：`{stack.metadata.get('json_path') or '未找到（按 PSD 图层顺序分配深度）'}`\n"
+        )
+        return webgl_html, comp, stack.summary_rows(), status
+
+    def run_seethrough_on_anime_poster(
+        self,
+        anime_asset_id: Optional[str],
+        uploaded_anime_img: Optional[str],
+        resolution: int,
+        strength: float,
+        max_shift: float,
+    ):
+        poster = self._resolve_poster(uploaded_anime_img, anime_asset_id)
+        self.pipeline.unload_models()
+        psd_path, json_path, log_text = run_seethrough_subprocess(
+            poster.path,
+            seethrough_root=DEFAULT_SEETHROUGH_ROOT,
+            resolution=int(resolution),
+        )
+        stack = load_seethrough_psd(psd_path, json_path=json_path, trim_transparent_margin=True, add_dark_backdrop=True)
+        self._last_seethrough_stack = stack
+        webgl_html = build_multilayer_webgl_html(
+            stack,
+            yaw_deg=6.0,
+            pitch_deg=0.0,
+            depth_strength=strength,
+            max_shift_ratio=max_shift,
+            title=f"See-through 拆层完成 — {poster.asset_id}",
+            subtitle=f"{len(stack.layers)} layers · {psd_path.name}",
+            height_px=600,
+            max_texture_dim=960,
+            enable_bg_depth_warp=False,
+        )
+        status = (
+            f"### See-through 子进程拆层完成 (`{poster.asset_id}`)\n"
+            f"- **输出 PSD**：`{psd_path}` | **图层数**：`{len(stack.layers)}`\n"
+            f"```text\n{log_text[-800:]}\n```"
+        )
+        return webgl_html, stack.composite_rgb(), stack.summary_rows(), status, gr.Dropdown(choices=self.seethrough_psd_choices(), value=str(psd_path))
+
+
+def create_poster_lab_app(dataset_dir: Optional[Path] = None) -> gr.Blocks:
+    ctrl = PosterLabController(dataset_dir=dataset_dir)
+    all_choices = ctrl.dataset_choices("ALL")
+    # Default to 02_lotr_fellowship if present so user can immediately inspect the V2 Bad Case fix!
+    default_aid = next((aid for _, aid in all_choices if "02_lotr" in aid), all_choices[0][1] if all_choices else None)
+    cat_choices = ["ALL"] + ctrl.dataset.categories
+    anime_choices = ctrl.dataset_choices("03_animation") or all_choices
+    psd_choices = ctrl.seethrough_psd_choices()
+    default_psd = psd_choices[0][1] if psd_choices else None
+
+    with gr.Blocks(title="Poster Intelligence Engine V2 — Multi-Mode LDI & Text-First Lab") as demo:
+        gr.Markdown(
+            "# Poster Intelligence Engine V2 — 海报自动解析与多模式空间分层实验室\n"
+            "支持 **V2 文字优先因果管线（无字场景图 → 深度/分层，零非遮罩篡改）**、"
+            "**LDI + SLIDE 深度感知可变分层（2–5 层 RGBA + 层内独立 16-bit DepthFlow 深度 + 局部窄带补全）**、"
+            "**文字优先三层刚性模式**、**单层 DepthFlow POM 对照**，以及 **See-through 二次元多层 PSD 视差**。"
+        )
+
+        with gr.Tabs():
+            # ==================== TAB 1: V2 Multi-Mode Poster Lab ====================
+            with gr.Tab("1. 海报解析与 V2 多模式视差实验室"):
+                with gr.Row():
+                    with gr.Column(scale=1, min_width=340):
+                        gr.Markdown("### 输入源")
+                        cat_dd = gr.Dropdown(label="测试集分类筛选", choices=cat_choices, value="ALL")
+                        poster_dd = gr.Dropdown(
+                            label="选择已有测试集海报",
+                            choices=all_choices,
+                            value=default_aid,
+                        )
+                        upload_img = gr.Image(
+                            label="或上传单张海报（优先于测试集选择）",
+                            type="filepath",
+                            height=165,
+                        )
+
+                        gr.Markdown("### V2 多模式分层架构（支持自动推荐 / 手动切换）")
+                        render_mode_radio = gr.Radio(
+                            label="空间分层与渲染模式",
+                            choices=[
+                                ("自动推荐最优模式 (Auto — 推荐)", "auto"),
+                                ("LDI 深度感知可变分层 (2–5层 + 局部窄带补全)", "ldi_depth_layers"),
+                                ("文字优先三层刚性视差 (Text-First BiRefNet)", "text_first_3layer"),
+                                ("单层 DepthFlow 16-bit POM (对照组)", "single_pom"),
+                            ],
+                            value="auto",
+                        )
+                        ldi_layers_sl = gr.Slider(
+                            label="LDI 空间层数覆盖（0 = 自动选择 1–4 层）",
+                            minimum=0,
+                            maximum=4,
+                            step=1,
+                            value=0,
+                        )
+                        inpaint_dd = gr.Radio(
+                            label="局部遮挡/文字移除补全引擎",
+                            choices=[
+                                ("Big-LaMa 神经补全（高质量，推荐）", "lama"),
+                                ("OpenCV Telea（极速预览）", "opencv_fast"),
+                            ],
+                            value="lama",
+                        )
+                        with gr.Row():
+                            subj_layer_cb = gr.Checkbox(label="启用主体层 (3层模式)", value=True)
+                            text_layer_cb = gr.Checkbox(label="独立刚性文字层 (去色溢)", value=True)
+
+                        gr.Markdown("### 深度模型与 OCR 配置")
+                        model_radio = gr.Radio(
+                            label="深度估计模型（单模型驻留显存）",
+                            choices=[
+                                ("Depth Anything V2 Small", "da2_small"),
+                                ("Depth Anything 3 Small", "da3_small"),
+                            ],
+                            value="da2_small",
+                        )
+                        device_radio = gr.Radio(
+                            label="推理设备",
+                            choices=["auto", "cuda", "cpu"],
+                            value="auto",
+                        )
+                        with gr.Row():
+                            ocr_enable_cb = gr.Checkbox(label="启用 PaddleOCR", value=True)
+                            ocr_preset_dd = gr.Dropdown(
+                                label="OCR 预设",
+                                choices=["ppocr_v6_det_v5_rec", "ppocr_v5_mobile", "ppocr_v6_medium"],
+                                value="ppocr_v6_det_v5_rec",
+                            )
+
+                        with gr.Accordion("高级：单层深度校正与消融开关", open=False):
+                            clip_cb = gr.Checkbox(label="异常深度分位截断 (2%–98%)", value=True)
+                            smooth_cb = gr.Checkbox(label="边缘感知平滑 (RGB Guided Filter)", value=True)
+                            contour_cb = gr.Checkbox(label="主体轮廓保护", value=True)
+                            text_prot_cb = gr.Checkbox(label="启用单层文字区域保护", value=True)
+                            text_strat_dd = gr.Dropdown(
+                                label="文字深度保护策略",
+                                choices=["local_plane", "foreground_lift", "displacement_clamp"],
+                                value="local_plane",
+                            )
+                            soft_blend_cb = gr.Checkbox(label="保护区域边缘羽化过渡", value=True)
+                            force_flat_cb = gr.Checkbox(label="强制降级为平面显示 (Flat Fallback)", value=False)
+
+                        gr.Markdown("### 视差与视角参数")
+                        strength_sl = gr.Slider(label="深度/分层强度", minimum=0.0, maximum=2.0, step=0.05, value=1.0)
+                        max_shift_sl = gr.Slider(label="最大视差位移比例", minimum=0.005, maximum=0.05, step=0.005, value=0.025)
+                        yaw_sl = gr.Slider(label="水平观察角 Yaw (deg)", minimum=-15.0, maximum=15.0, step=1.0, value=8.0)
+                        pitch_sl = gr.Slider(label="垂直观察角 Pitch (deg)", minimum=-15.0, maximum=15.0, step=1.0, value=0.0)
+
+                        run_btn = gr.Button("运行 V2 海报解析与分层渲染", variant="primary")
+                        with gr.Row():
+                            export_btn = gr.Button("导出资源包 (含多层与诊断)")
+                            unload_btn = gr.Button("释放 GPU 显存")
+                        export_status = gr.Markdown("")
+                        export_zip = gr.File(label="下载导出的资源包 ZIP")
+
+                    with gr.Column(scale=2):
+                        webgl_out = gr.HTML(label="V2 预乘 Alpha 多层 WebGL 视差预览（右侧抽屉可开关各层）")
+                        with gr.Tabs():
+                            with gr.Tab("可变多图层 RGBA 拆解画廊"):
+                                layer_gallery = gr.Gallery(
+                                    label="拆解后的全部 RGBA 图层（远 → 近 → 刚性文字）",
+                                    columns=5,
+                                    height=340,
+                                    object_fit="contain",
+                                )
+                                layer_table = gr.Dataframe(
+                                    headers=["#", "图层名称", "近度 z", "保护/深度属性", "有效像素占比"],
+                                    label="V2 多图层栈元数据",
+                                    interactive=False,
+                                )
+                            with gr.Tab("V2 文字三遮罩与零视差误差诊断"):
+                                diag_summary_md = gr.Markdown("")
+                                with gr.Row():
+                                    tfs_out = gr.Image(label="无字场景工作图 (text_free_scene)", type="numpy")
+                                    ocr_reg_out = gr.Image(label="1. OCR 区域遮罩", type="numpy")
+                                    txt_alpha_out = gr.Image(label="2. 文字 Alpha 笔画遮罩", type="numpy")
+                                    txt_rem_out = gr.Image(label="3. 紧贴笔画移除遮罩", type="numpy")
+                                with gr.Row():
+                                    recomp_out = gr.Image(label="零视差重合成图 (0°)", type="numpy")
+                                    err_heat_out = gr.Image(label="5x 像素误差热力图 (TURBO)", type="numpy")
+                                    txt_rgba_out = gr.Image(label="去色溢 Straight-Alpha 纯文字层", type="numpy")
+                            with gr.Tab("原始海报 / 原始深度 / 校正深度"):
+                                with gr.Row():
+                                    orig_out = gr.Image(label="原始海报", type="numpy")
+                                    raw_depth_out = gr.Image(label="原始深度图", type="numpy")
+                                    ref_depth_out = gr.Image(label="校正后深度图", type="numpy")
+                            with gr.Tab("OCR 检测与明细"):
+                                with gr.Row():
+                                    ocr_vis_out = gr.Image(label="OCR 检测结果（绿=成功，橙=未识别仍保护）", type="numpy")
+                                    mask_out = gr.Image(label="区域级羽化文字保护遮罩", type="numpy")
+                                ocr_table = gr.Dataframe(
+                                    headers=["#", "识别文本", "置信度", "状态", "已保护", "坐标 [x1,y1,x2,y2]"],
+                                    label="OCR 检出明细",
+                                    interactive=False,
+                                )
+                            with gr.Tab("单层 POM 角度渲染"):
+                                rendered_out = gr.Image(label="服务器端单层 POM 视角渲染", type="numpy")
+                            with gr.Tab("实测指标与系统诊断"):
+                                metrics_md = gr.Markdown("")
+
+                def _filter_cat(cat: str):
+                    ch = ctrl.dataset_choices(cat)
+                    return gr.Dropdown(choices=ch, value=ch[0][1] if ch else None)
+
+                cat_dd.change(_filter_cat, inputs=[cat_dd], outputs=[poster_dd])
+
+                run_btn.click(
+                    ctrl.run_single,
+                    inputs=[
+                        upload_img,
+                        poster_dd,
+                        render_mode_radio,
+                        ldi_layers_sl,
+                        inpaint_dd,
+                        subj_layer_cb,
+                        text_layer_cb,
+                        model_radio,
+                        device_radio,
+                        ocr_enable_cb,
+                        ocr_preset_dd,
+                        clip_cb,
+                        smooth_cb,
+                        contour_cb,
+                        text_prot_cb,
+                        text_strat_dd,
+                        soft_blend_cb,
+                        force_flat_cb,
+                        strength_sl,
+                        max_shift_sl,
+                        yaw_sl,
+                        pitch_sl,
+                    ],
+                    outputs=[
+                        webgl_out,
+                        layer_gallery,
+                        layer_table,
+                        tfs_out,
+                        ocr_reg_out,
+                        txt_alpha_out,
+                        txt_rem_out,
+                        recomp_out,
+                        err_heat_out,
+                        txt_rgba_out,
+                        diag_summary_md,
+                        rendered_out,
+                        orig_out,
+                        raw_depth_out,
+                        ref_depth_out,
+                        ocr_vis_out,
+                        mask_out,
+                        ocr_table,
+                        metrics_md,
+                    ],
+                )
+
+                for sl in (yaw_sl, pitch_sl, strength_sl, max_shift_sl):
+                    sl.release(
+                        ctrl.rerender_angle,
+                        inputs=[yaw_sl, pitch_sl, strength_sl, max_shift_sl],
+                        outputs=[rendered_out, webgl_out],
+                    )
+
+                export_btn.click(ctrl.export_current_bundle, inputs=[], outputs=[export_status, export_zip])
+                unload_btn.click(
+                    lambda: (ctrl.pipeline.unload_models(), "已卸载模型并清理 CUDA 缓存。")[1],
+                    inputs=[],
+                    outputs=[export_status],
+                )
+
+            # ==================== TAB 2: Multi-Strategy Side-by-Side Comparison ====================
+            with gr.Tab("2. 方案对比（V1 三层 vs V2 文字优先 vs LDI 深度分层 vs 单层 POM）"):
+                preset_choices = [
+                    "A: DA2-Small Raw (单层 POM)",
+                    "B: DA2-Small Refined + Text Protected (单层 POM)",
+                    "E: DA2-Small + V1 Legacy 3-Layer (原始三层)",
+                    "G: DA2-Small + V2 Text-First 3-Layer (文字优先三层)",
+                    "H: DA2-Small + V2 LDI Depth-Aware (深度感知可变分层)",
+                    "C: DA3-Small Raw (单层 POM)",
+                    "D: DA3-Small Refined + Text Protected (单层 POM)",
+                    "I: DA3-Small + V2 LDI Depth-Aware (深度感知可变分层)",
+                ]
+                with gr.Row():
+                    cmp_left = gr.Dropdown(label="左侧方案", choices=preset_choices, value=preset_choices[2])
+                    cmp_right = gr.Dropdown(label="右侧方案", choices=preset_choices, value=preset_choices[4])
+                    cmp_yaw = gr.Slider(label="对比视角 Yaw (deg)", minimum=-15, maximum=15, step=1, value=10)
+                    cmp_pitch = gr.Slider(label="对比视角 Pitch (deg)", minimum=-15, maximum=15, step=1, value=0)
+                    cmp_btn = gr.Button("执行左右实时对比", variant="primary")
+
+                cmp_summary_md = gr.Markdown("")
+                with gr.Row():
+                    cmp_html_l = gr.HTML(label="左侧方案 WebGL 实时预览")
+                    cmp_html_r = gr.HTML(label="右侧方案 WebGL 实时预览")
+                with gr.Row():
+                    cmp_depth_l = gr.Image(label="左侧深度图", type="numpy")
+                    cmp_depth_r = gr.Image(label="右侧深度图", type="numpy")
+                with gr.Row():
+                    cmp_par_l = gr.Image(label="左侧 POM 视角图", type="numpy")
+                    cmp_par_r = gr.Image(label="右侧 POM 视角图", type="numpy")
+
+                cmp_btn.click(
+                    ctrl.run_compare,
+                    inputs=[
+                        upload_img,
+                        poster_dd,
+                        cmp_left,
+                        cmp_right,
+                        cmp_yaw,
+                        cmp_pitch,
+                        max_shift_sl,
+                        device_radio,
+                    ],
+                    outputs=[
+                        cmp_html_l,
+                        cmp_html_r,
+                        cmp_depth_l,
+                        cmp_depth_r,
+                        cmp_par_l,
+                        cmp_par_r,
+                        cmp_summary_md,
+                    ],
+                )
+
+            # ==================== TAB 3: See-through Anime PSD Lab (Scheme 2) ====================
+            with gr.Tab("3. See-through 二次元多层 PSD 视差"):
+                gr.Markdown(
+                    "### 方案 2：接入 `G:\\妙妙工具箱\\see-through-main` 二次元多层拆解引擎\n"
+                    "- 支持**直接加载**本机已生成的分层 `.psd`（自动读取同目录 `.psd.json` 中的各部件真实 `depth_median`）；\n"
+                    "- 也支持针对**二次元/动画类海报**通过独立子进程调用 `see-through-main`（NF4 量化，调用前会自动卸载主引擎显存）。"
+                )
+                with gr.Row():
+                    with gr.Column(scale=1, min_width=330):
+                        gr.Markdown("#### 方式 A：加载已有分层 PSD（秒开预览）")
+                        st_psd_dd = gr.Dropdown(
+                            label="本机 see-through-main 已有 PSD",
+                            choices=psd_choices,
+                            value=default_psd,
+                        )
+                        st_upload_psd = gr.File(label="或上传分层 .psd 文件", file_types=[".psd"])
+                        st_upload_json = gr.File(label="可选：上传配套 .psd.json 深度文件", file_types=[".json"])
+                        with gr.Row():
+                            st_trim_cb = gr.Checkbox(label="自动裁除四周透明留白", value=True)
+                            st_bg_cb = gr.Checkbox(label="叠加深色卡片底衬", value=True)
+                        st_strength_sl = gr.Slider(label="多层视差深度强度", minimum=0.2, maximum=2.0, step=0.05, value=1.1)
+                        st_shift_sl = gr.Slider(label="最大视差位移比例", minimum=0.005, maximum=0.05, step=0.005, value=0.028)
+                        st_load_btn = gr.Button("加载多层 PSD 并启动 WebGL 视差", variant="primary")
+
+                        gr.Markdown("---\n#### 方式 B：调用 See-through 对动画图拆层（离线约 2–4 分钟）")
+                        st_anime_dd = gr.Dropdown(
+                            label="选择动画类测试集海报",
+                            choices=anime_choices,
+                            value=anime_choices[0][1] if anime_choices else None,
+                        )
+                        st_anime_upload = gr.Image(label="或上传二次元立绘/番剧图", type="filepath", height=160)
+                        st_res_radio = gr.Radio(label="推理分辨率", choices=[768, 1024], value=1024)
+                        st_run_btn = gr.Button("启动 See-through NF4 子进程拆层")
+
+                    with gr.Column(scale=2):
+                        st_webgl_out = gr.HTML(label="See-through 多图层 WebGL 刚性视差预览")
+                        st_status_md = gr.Markdown("")
+                        with gr.Row():
+                            st_comp_out = gr.Image(label="全部可见图层合成预览", type="numpy")
+                            st_layers_df = gr.Dataframe(
+                                headers=["#", "部件图层名", "近度 z", "类型", "有效像素占比"],
+                                label="PSD 图层与深度表",
+                                interactive=False,
+                            )
+
+                st_load_btn.click(
+                    ctrl.load_seethrough_preview,
+                    inputs=[
+                        st_psd_dd,
+                        st_upload_psd,
+                        st_upload_json,
+                        st_trim_cb,
+                        st_bg_cb,
+                        st_strength_sl,
+                        st_shift_sl,
+                    ],
+                    outputs=[st_webgl_out, st_comp_out, st_layers_df, st_status_md],
+                )
+
+                st_run_btn.click(
+                    ctrl.run_seethrough_on_anime_poster,
+                    inputs=[st_anime_dd, st_anime_upload, st_res_radio, st_strength_sl, st_shift_sl],
+                    outputs=[st_webgl_out, st_comp_out, st_layers_df, st_status_md, st_psd_dd],
+                )
+
+            # ==================== TAB 4: Dataset Overview ====================
+            with gr.Tab("4. 测试集清单与完整性"):
+                summary = ctrl.dataset.integrity_summary()
+                gr.Markdown(
+                    f"- 测试集目录：`{summary['dataset_dir']}`\n"
+                    f"- 已发现海报：`{summary['total_discovered']}` 张（有效 `{summary['valid_count']}`，损坏 `{summary['invalid_count']}`，重复哈希 `{len(summary['duplicate_hashes'])}`）\n"
+                    f"- 分类分布：`{summary['by_category']}`"
+                )
+                ds_rows = [
+                    [
+                        r.asset_id,
+                        r.category,
+                        r.manifest_meta.get("title_zh", ""),
+                        f"{r.width}x{r.height}",
+                        r.image_format,
+                        r.sha256[:12],
+                        r.manifest_meta.get("test_focus", ""),
+                    ]
+                    for r in ctrl.dataset.records
+                ]
+                gr.Dataframe(
+                    headers=["asset_id", "分类", "片名", "分辨率", "格式", "SHA-256 (前12位)", "测试重点"],
+                    value=ds_rows,
+                    interactive=False,
+                )
+
+    return demo

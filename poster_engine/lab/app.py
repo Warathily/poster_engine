@@ -26,6 +26,8 @@ from typing import Any, Optional
 import gradio as gr
 import numpy as np
 
+from poster_engine.card_bundle import load_card_bundle_as_stack
+from poster_engine.card_pipeline import UnifiedCardConfig, UnifiedCardPipeline, UnifiedCardResult
 from poster_engine.config import (
     DepthConfig,
     DepthPostprocessConfig,
@@ -103,6 +105,7 @@ class PosterLabController:
         self.clean_scene_engine = PosterCleanSceneEngine(device="auto")
         self.live_depth_engine = LiveActionDepthEngine(device="auto")
         self.anime_depth_engine = AnimeDepthEngine(device="auto")
+        self.card_pipeline = UnifiedCardPipeline(device="auto")
         self.qwen_report = QwenImageLayeredAdapter().check_hardware_support()
 
         self._text_sep_cache: dict[tuple, TextSeparationResult] = {}
@@ -131,6 +134,7 @@ class PosterLabController:
         self._last_live_asset_id: Optional[str] = None
         self._last_anime_result: Optional[AnimeDepthResult] = None
         self._last_anime_asset_id: Optional[str] = None
+        self._last_card_result: Optional[UnifiedCardResult] = None
 
     def dataset_choices(self, category: str = "ALL") -> list[tuple[str, str]]:
         recs = self.dataset.valid_records
@@ -1812,6 +1816,163 @@ class PosterLabController:
                     zf.write(p, arcname=p.name)
         return f"已导出完整文字透明 PNG 资源包（共 {len(files)} 个文件）：`{zip_path}`", str(zip_path)
 
+    # -------------------- Unified Card Pipeline (Tab 0) --------------------
+    def list_cached_card_bundles(self) -> list[tuple[str, str]]:
+        """Discover existing v2.1.0 Card Asset Bundles for instant zero-GPU preview."""
+        import json
+
+        root = default_outputs_root()
+        choices: list[tuple[str, str]] = []
+        for base in (root / "card_bundles", root / "unified_card_validation" / "bundles"):
+            if not base.is_dir():
+                continue
+            for mf in sorted(base.glob("*/card_manifest.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+                try:
+                    m = json.loads(mf.read_text(encoding="utf-8"))
+                    aid = m.get("asset_id") or mf.parent.name
+                    trk = m.get("track", "?")
+                    nl = len(m.get("layers", []))
+                    tag = "验证集" if "validation" in str(base) else "已导出"
+                    choices.append((f"[{tag}] {aid} · {trk} · {nl}层", str(mf.parent)))
+                except Exception:
+                    continue
+        return choices
+
+    def _format_card_bundle_outputs(
+        self,
+        bundle_dir: Path,
+        zip_path: Optional[Path] = None,
+    ):
+        import cv2
+
+        stack, manifest = load_card_bundle_as_stack(bundle_dir)
+        w = int(manifest["source"]["width"])
+        h = int(manifest["source"]["height"])
+        track = manifest.get("track", "?")
+        routing = manifest.get("routing") or {}
+        defaults = manifest.get("card_render_defaults") or {}
+        shift = float(defaults.get("recommended_max_shift_ratio", 0.008))
+        focus_z = float(defaults.get("recommended_focus_depth", 0.5))
+
+        webgl_html = build_multilayer_webgl_html(
+            stack,
+            yaw_deg=0.0,
+            pitch_deg=0.0,
+            depth_strength=1.0,
+            max_shift_ratio=shift,
+            focus_depth=focus_z,
+            title=f"闪卡标准资源包 v{manifest.get('protocol_version', '2.1.0')} — {manifest.get('asset_id', bundle_dir.name)}",
+            subtitle=f"Track={track} · {len(stack.layers)} layers · Foil={defaults.get('recommended_foil_mode', '-')}",
+            height_px=600,
+            max_texture_dim=960,
+        )
+
+        comp_rgb = read_image_rgb(bundle_dir / manifest["preview"]["card_composite"])
+        parallax_rgb = read_image_rgb(bundle_dir / manifest["preview"]["parallax_grid"])
+        depth_vis_rgb = read_image_rgb(bundle_dir / manifest["scene"]["depth_vis"])
+        clean_rgb = read_image_rgb(bundle_dir / manifest["scene"]["clean_scene"])
+
+        def _tag(ly):
+            if ly.is_rigid:
+                return "刚性锁形"
+            return "深度起伏" if ly.allow_depth_warp else "锁形防撕裂"
+
+        gallery = [
+            (_rgba_on_checkerboard(ly.rgba), f"{i}: {ly.name} (z={ly.closeness:.2f}, {_tag(ly)})")
+            for i, ly in enumerate(stack.layers)
+        ]
+
+        mask_gallery = []
+        masks_meta = manifest.get("masks") or {}
+        for key, label in (
+            ("title_foil_mask", "标题烫金/浮雕遮罩 (title_foil_mask)"),
+            ("subject_rim_mask", "主体全息轮廓边遮罩 (subject_rim_mask)"),
+            ("text_removal_mask", "文字移除掩码 (text_removal_mask)"),
+        ):
+            rel = masks_meta.get(key)
+            if rel and (bundle_dir / rel).is_file():
+                from PIL import Image
+
+                with Image.open(bundle_dir / rel) as mim:
+                    m_u8 = np.asarray(mim.convert("L"), dtype=np.uint8)
+                mask_gallery.append((_gray_to_rgb(m_u8), label))
+
+        if zip_path is None:
+            cand_zip = bundle_dir.parent / f"{bundle_dir.name}.zip"
+            if cand_zip.is_file():
+                zip_path = cand_zip
+
+        metrics = manifest.get("metrics") or {}
+        summary_md = (
+            f"### 闪卡标准资源包 v{manifest.get('protocol_version', '2.1.0')} — `{manifest.get('asset_id')}` ({w}×{h})\n"
+            f"- **自动路由结果**：`{track}` | **来源**：`{routing.get('source', '-')}` | **置信度**：`{routing.get('confidence', 0):.2f}` | **理由**：{routing.get('reason', '-')}\n"
+            f"- **图层结构**：`{len(stack.layers)}` 层（其中 `{sum(1 for l in stack.layers if not l.allow_depth_warp)}` 层锁定防撕裂） | **推荐位移**：`{shift:.3f}` | **推荐烫金/镭射**：`{defaults.get('recommended_foil_mode', '-')}`\n"
+            f"- **光学遮罩**：Foil=`{'有' if masks_meta.get('title_foil_mask') else '无'}` · Rim=`{'有' if masks_meta.get('subject_rim_mask') else '无'}` | **峰值显存**：`{metrics.get('pipeline_peak_vram_mb', metrics.get('peak_vram_mb', 0)):.1f} MiB` | **耗时**：`{metrics.get('pipeline_total_time_ms', metrics.get('total_time_ms', 0)) / 1000.0:.2f} s`\n"
+            f"- **资源目录**：`{bundle_dir}`"
+        )
+        return (
+            webgl_html,
+            comp_rgb,
+            clean_rgb,
+            parallax_rgb,
+            depth_vis_rgb,
+            gallery,
+            mask_gallery,
+            str(zip_path) if zip_path and zip_path.is_file() else None,
+            summary_md,
+        )
+
+    def load_cached_card_bundle(self, bundle_dir_str: Optional[str]):
+        if not bundle_dir_str:
+            raise gr.Error("当前没有已缓存的闪卡标准资源包，请先点击下方按钮一键生成。")
+        bdir = Path(bundle_dir_str)
+        if not (bdir / "card_manifest.json").is_file():
+            raise gr.Error(f"无效的闪卡资源包目录: {bdir}")
+        return self._format_card_bundle_outputs(bdir)
+
+    def run_unified_card_pipeline(
+        self,
+        uploaded_path: Optional[str],
+        selected_asset_id: Optional[str],
+        requested_track: str,
+        router_backend: str,
+        removal_scope: str,
+        live_scene_mode: str,
+        enable_bokeh: bool,
+        enable_emblem_cutout: bool,
+        title_audit_mode: str,
+        subject_vision_assist: str,
+        reuse_caches: bool,
+    ):
+        poster = self._resolve_poster(uploaded_path, selected_asset_id)
+        self.pipeline.unload_models()
+        self.typography_engine.unload_gpu_models()
+        self.clean_scene_engine.unload_gpu_models()
+        self.live_depth_engine.unload_gpu_models()
+        self.anime_depth_engine.unload_gpu_models()
+
+        cfg = UnifiedCardConfig(
+            requested_track=requested_track,  # type: ignore[arg-type]
+            router_backend=router_backend,  # type: ignore[arg-type]
+            removal_scope=removal_scope,  # type: ignore[arg-type]
+            reuse_caches=bool(reuse_caches),
+            live_scene_mode=live_scene_mode,  # type: ignore[arg-type]
+            graphic_enable_emblem_cutout=bool(enable_emblem_cutout),
+            device="auto",
+            enable_bokeh=bool(enable_bokeh),
+            title_audit_mode=title_audit_mode,  # type: ignore[arg-type]
+            subject_vision_assist=subject_vision_assist,  # type: ignore[arg-type]
+            export_zip=True,
+            validate_export=True,
+        )
+        try:
+            res = self.card_pipeline.run(poster.path if uploaded_path else poster.asset_id, cfg=cfg)
+        except Exception as exc:
+            raise gr.Error(f"统一闪卡管线运行失败：{exc}") from exc
+
+        self._last_card_result = res
+        return self._format_card_bundle_outputs(res.bundle_dir, zip_path=res.zip_path)
+
 
 def create_poster_lab_app(dataset_dir: Optional[Path] = None) -> gr.Blocks:
     ctrl = PosterLabController(dataset_dir=dataset_dir)
@@ -1822,16 +1983,140 @@ def create_poster_lab_app(dataset_dir: Optional[Path] = None) -> gr.Blocks:
     anime_choices = ctrl.dataset_choices("03_animation") or all_choices
     psd_choices = ctrl.seethrough_psd_choices()
     default_psd = psd_choices[0][1] if psd_choices else None
+    cached_card_choices = ctrl.list_cached_card_bundles()
+    default_card_bundle = cached_card_choices[0][1] if cached_card_choices else None
 
     with gr.Blocks(title="Poster Intelligence Engine V2 — Multi-Mode LDI & Text-First Lab") as demo:
         gr.Markdown(
             "# Poster Intelligence Engine V2 — 海报自动解析与多模式空间分层实验室\n"
-            "支持 **V2 文字优先因果管线（无字场景图 → 深度/分层，零非遮罩篡改）**、"
-            "**LDI + SLIDE 深度感知可变分层（2–5 层 RGBA + 层内独立 16-bit DepthFlow 深度 + 局部窄带补全）**、"
-            "**文字优先三层刚性模式**、**单层 DepthFlow POM 对照**，以及 **See-through 二次元多层 PSD 视差**。"
+            "支持 **统一三轨道自动路由 + 闪卡标准资源包 v2.1 导出（轨道 1 真人影视 / 轨道 2 动画番剧 / 轨道 3 平面图形兜底）**、"
+            "**电影主副标题提取**、**原生 1:1 无字底图修复** 与 **WebGL 预乘 Alpha 防撕裂交互预览**。"
         )
 
         with gr.Tabs():
+            with gr.Tab("0. 闪卡一键解析与标准包导出"):
+                gr.Markdown(
+                    "### 统一闪卡解析管线 (`UnifiedCardPipeline` + Protocol v2.1.0)\n"
+                    "- **一键闭环**：输入任意海报 → 自动提取主副标题 → 原生 1:1 无字底图修复 → **自动路由（轨道 1 真人 / 轨道 2 动画 / 轨道 3 平面图形防变形兜底）** → 输出防撕裂多层 RGBA、16-bit 深度与**烫金/全息光学遮罩 (`title_foil_mask` / `subject_rim_mask`)** 并打包标准 `.zip` 资源包。"
+                )
+                with gr.Row():
+                    with gr.Column(scale=1, min_width=340):
+                        card_cached_dd = gr.Dropdown(
+                            label="秒开已生成的闪卡标准包（零显存直载）",
+                            choices=cached_card_choices,
+                            value=default_card_bundle,
+                        )
+                        card_load_btn = gr.Button("秒开已生成闪卡包")
+                        gr.Markdown("---")
+                        card_poster = gr.Dropdown(label="测试集海报（42 张跨 6 类）", choices=all_choices, value=default_aid)
+                        card_upload = gr.Image(label="或上传任意海报", type="filepath", height=180)
+                        card_track = gr.Radio(
+                            label="轨道选择",
+                            choices=[
+                                ("自动识别路由 (推荐)", "auto"),
+                                ("轨道 1：真人影视防撕裂", "live_action"),
+                                ("轨道 2：动画番剧赛璐璐", "anime"),
+                                ("轨道 3：平面图形/极简排版兜底", "graphic_flat"),
+                            ],
+                            value="auto",
+                        )
+                        card_router_backend = gr.Radio(
+                            label="自动路由后端",
+                            choices=[
+                                ("本地 Qwen3-VL + 空白平面守卫 (推荐)", "auto"),
+                                ("纯 CPU 启发式 (极速离线)", "heuristic"),
+                                ("DeepSeek 云端视觉路由", "deepseek"),
+                            ],
+                            value="auto",
+                        )
+                        card_scope = gr.Radio(
+                            label="无字底图去字范围",
+                            choices=[("全去字 (all_text)", "all_text"), ("仅去主副标题 (title_only)", "title_only")],
+                            value="all_text",
+                        )
+                        card_live_mode = gr.Radio(
+                            label="轨道 1 细分策略",
+                            choices=[("自动", "auto"), ("人物锁形", "character"), ("风景/建筑多层", "scenic")],
+                            value="auto",
+                        )
+                        with gr.Row():
+                            card_bokeh = gr.Checkbox(label="开启分层虚化", value=False)
+                            card_emblem = gr.Checkbox(label="轨道 3 尝试提取独立图形主体", value=True)
+                            card_reuse = gr.Checkbox(label="复用已验证缓存", value=True)
+                        with gr.Accordion("可选 DeepSeek 云端视觉补查（默认关闭）", open=False):
+                            card_title_audit = gr.Radio(
+                                label="标题分割核查",
+                                choices=[("关闭", "off"), ("省成本兜底", "cost_saver"), ("逐图核查", "per_image")],
+                                value="off",
+                            )
+                            card_subj_assist = gr.Radio(
+                                label="主体补查",
+                                choices=[("关闭", "off"), ("省成本兜底", "cost_saver"), ("逐图核查", "per_image")],
+                                value="off",
+                            )
+                        card_run_btn = gr.Button("一键生成闪卡标准资源包 (v2.1.0)", variant="primary")
+                        card_status = gr.Markdown("选择海报后点击生成，或直接秒开已有闪卡标准包。")
+                        card_zip_file = gr.File(label="下载标准闪卡资源包 (.zip)")
+                    with gr.Column(scale=2):
+                        card_webgl = gr.HTML(label="交互式 2.5D 防撕裂闪卡预览")
+                        with gr.Tabs():
+                            with gr.Tab("成片 & 无字底图"):
+                                with gr.Row():
+                                    card_comp_img = gr.Image(label="零视差重合成成片")
+                                    card_clean_img = gr.Image(label="无字干净底图")
+                            with gr.Tab("多角度立体视差 & 深度图"):
+                                card_parallax_img = gr.Image(label="左 / 中 / 右多角度防撕裂核查")
+                                card_depth_img = gr.Image(label="精修 16-bit 深度可视化")
+                            with gr.Tab("拆解图层画廊"):
+                                card_layers_gal = gr.Gallery(label="由远及近 RGBA 分层（含锁形标记）", columns=3)
+                            with gr.Tab("烫金 / 全息光学遮罩"):
+                                card_masks_gal = gr.Gallery(label="供实时渲染引擎消费的光学特效遮罩", columns=3)
+
+                card_load_btn.click(
+                    ctrl.load_cached_card_bundle,
+                    inputs=[card_cached_dd],
+                    outputs=[
+                        card_webgl,
+                        card_comp_img,
+                        card_clean_img,
+                        card_parallax_img,
+                        card_depth_img,
+                        card_layers_gal,
+                        card_masks_gal,
+                        card_zip_file,
+                        card_status,
+                    ],
+                )
+                card_run_btn.click(
+                    ctrl.run_unified_card_pipeline,
+                    inputs=[
+                        card_upload,
+                        card_poster,
+                        card_track,
+                        card_router_backend,
+                        card_scope,
+                        card_live_mode,
+                        card_bokeh,
+                        card_emblem,
+                        card_title_audit,
+                        card_subj_assist,
+                        card_reuse,
+                    ],
+                    outputs=[
+                        card_webgl,
+                        card_comp_img,
+                        card_clean_img,
+                        card_parallax_img,
+                        card_depth_img,
+                        card_layers_gal,
+                        card_masks_gal,
+                        card_zip_file,
+                        card_status,
+                    ],
+                    concurrency_limit=1,
+                    concurrency_id="poster_gpu",
+                )
+
             with gr.Tab("5. 电影主副标题"):
                 gr.Markdown(
                     "### 自动提取电影主标题与副标题\n"

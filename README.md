@@ -4,7 +4,24 @@
 
 仓库地址：https://github.com/Warathily/poster_engine
 
-## 当前文字提取入口
+## 统一闪卡一键入口（推荐 · Protocol v2.1.0）
+
+已将主副标题提取、原生 1:1 无字底图修复、**自动三轨道路由（轨道 1 真人 / 轨道 2 动画 / 轨道 3 平面图形防变形兜底）** 与 **标准闪卡资源包 v2.1.0（含烫金/全息光学遮罩 + 校验 + ZIP）** 收口为单一入口：
+
+```powershell
+# 单张海报一键解析并导出标准闪卡包 ZIP（支持文件路径或 42 张测试集 asset_id）
+python scripts/run_card_pipeline.py --input 19_vertigo
+
+# 批量处理指定类别并校验标准包
+python scripts/run_card_pipeline.py --category 04_typography_graphic
+
+# 跨 6 类 13 张代表海报 GPU 端到端验收
+python scripts/verify_unified_pipeline.py --router-backend auto --device cuda
+```
+
+实验室首屏 **`0. 闪卡一键解析与标准包导出`** 页签支持一键生成、秒开已缓存标准包与 ZIP 下载。完整架构、协议字段与 13/13 GPU 实测结果见 [统一闪卡管线与资源包协议 v2.1.0](docs/UNIFIED_CARD_PIPELINE.md)。
+
+## 各分阶段独立入口
 
 **仅电影主副标题的新流程**（不填写片名；固定本机配置）：
 

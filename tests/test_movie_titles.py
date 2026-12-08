@@ -10,7 +10,14 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from poster_engine.typography.title_engine import MovieTitleEngine, TitleExtraction, matte_title_crop
+from poster_engine.typography.title_engine import (
+    MovieTitleEngine,
+    TitleExtraction,
+    classify_title_ocr_exclusions,
+    matte_title_crop,
+    merge_tiled_logits,
+    recover_outer_bevel_support,
+)
 from poster_engine.typography.title_locator import TitleRegion, parse_title_regions
 
 
@@ -118,6 +125,102 @@ class MovieTitleContracts(unittest.TestCase):
                 with Image.open(path) as image:
                     self.assertEqual(image.mode, "RGBA")
                     np.testing.assert_array_equal(np.array(image), expected)
+
+    def test_studio_brand_and_same_line_sibling_excluded_without_dropping_studio_titles(self):
+        rows, matches, rejected, _ = classify_title_ocr_exclusions(
+            "title",
+            "AVENGERS",
+            (289, 1920, 1508, 2369),
+            [
+                ("MARVELS", (771, 1952, 963, 2040)),
+                ("LSTUDIOS", (913, 1951, 1114, 2040)),
+                ("AVENGERS", (300, 2060, 1480, 2340)),
+            ],
+            (2700, 1800),
+        )
+        by_text = {r["text"]: r["excluded"] for r in rows}
+        self.assertTrue(by_text["MARVELS"])
+        self.assertTrue(by_text["LSTUDIOS"])
+        self.assertFalse(by_text["AVENGERS"])
+        self.assertEqual(len(rejected), 2)
+        self.assertEqual(len(matches), 1)
+
+        # A movie whose actual title contains STUDIO must never be excluded.
+        rows2, _, rejected2, _ = classify_title_ocr_exclusions(
+            "title",
+            "STUDIO 54",
+            (100, 100, 600, 260),
+            [("STUDIO", (120, 120, 420, 240)), ("54", (440, 120, 560, 240))],
+            (1000, 800),
+        )
+        self.assertFalse(any(r["excluded"] for r in rows2))
+        self.assertEqual(rejected2, [])
+
+    def test_short_subtitles_and_short_subtitle_words_pass_local_ocr_alignment(self):
+        rows, matches, rejected, covered = classify_title_ocr_exclusions(
+            "subtitle",
+            "Bad",
+            (320, 430, 560, 565),
+            [("Bad", (333, 438, 552, 559)), ("56", (432, 441, 466, 469))],
+            (1287, 858),
+        )
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(float(np.mean(covered)), 1.0)
+        self.assertEqual(len(rejected), 1)
+        self.assertFalse(rows[0]["excluded"])
+        self.assertTrue(rows[1]["excluded"])
+
+        rows2, matches2, _, _ = classify_title_ocr_exclusions(
+            "subtitle",
+            "THE WANDERING EARTH",
+            (300, 450, 650, 610),
+            [("THE", (305, 470, 345, 520)), ("WANDERING", (350, 465, 620, 530))],
+            (1434, 1024),
+        )
+        self.assertEqual(len(matches2), 2)
+        self.assertFalse(rows2[0]["excluded"])
+
+    def test_tiling_merge_preserves_strokes_dropped_by_context_poor_tiles(self):
+        global_logits = np.full((60, 120), -4.0, np.float32)
+        global_logits[10:50, 10:20] = 4.0   # Left bar of 'D' detected globally
+        global_logits[10:50, 80:95] = 4.0   # Right stroke detected by both
+        tile_logits = np.full((60, 120), -4.0, np.float32)
+        tile_logits[10:50, 81:94] = 4.5     # Slightly sharper right stroke, left bar missed
+        weight = np.ones((60, 120), np.float32)
+        merged = merge_tiled_logits(global_logits, tile_logits, weight)
+        self.assertGreater(float(merged[30, 15]), 2.0)   # Left bar rescued
+        self.assertLess(float(merged[30, 80]), 0.0)      # Sharp tile contour kept on right stroke
+
+    def test_outer_bevel_recovery_expands_stroked_logo_but_not_flat_text(self):
+        # Synthetic beveled logo: purple core + 6px bright gold rim on dark background.
+        rgb = np.full((160, 240, 3), (20, 18, 35), np.uint8)
+        rgb[44:116, 44:196] = (235, 175, 45)  # 6px golden metallic outer bevel
+        rgb[50:110, 50:190] = (90, 70, 200)   # purple inner face
+        prob = np.zeros((160, 240), np.float32)
+        prob[50:110, 50:190] = 0.95
+        recovered = recover_outer_bevel_support(rgb, prob)
+        self.assertGreaterEqual(float(recovered[47, 120]), 0.8)  # Bevel recovered
+        self.assertLess(float(recovered[25, 120]), 0.1)          # Background untouched
+
+        # Flat white text on dark background must NOT expand into background.
+        flat = np.full((160, 240, 3), (20, 30, 25), np.uint8)
+        flat[50:110, 50:190] = (245, 245, 245)
+        unchanged = recover_outer_bevel_support(flat, prob)
+        np.testing.assert_array_equal(unchanged, prob)
+
+    def test_low_alpha_edge_does_not_amplify_textured_background_into_rainbow_speckles(self):
+        rng = np.random.default_rng(7)
+        rgb = rng.integers(10, 65, size=(80, 120, 3), dtype=np.uint8)
+        rgb[20:60, 25:95] = (250, 250, 250)
+        prob = np.zeros((80, 120), np.float32)
+        prob[20:60, 25:95] = 0.95
+        edge_alpha = np.zeros((80, 120), np.float32)
+        edge_alpha[20:60, 25:95] = 1.0
+        edge_alpha[19, 25:95] = 0.08
+        rgba = matte_title_crop(rgb, prob, edge_alpha=edge_alpha)
+        fringe = rgba[19, 25:95, :3].astype(np.int32)
+        chroma = fringe.max(axis=1) - fringe.min(axis=1)
+        self.assertLess(int(chroma.max()), 35)
 
 
 if __name__ == "__main__":

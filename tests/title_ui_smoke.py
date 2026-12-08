@@ -28,11 +28,17 @@ with sync_playwright() as p:
     page.screenshot(path=str(out / "02_title_result.png"), full_page=True)
     assert page.get_by_text("THE LORD OF THE RINGS", exact=True).count() > 0, page.locator("body").inner_text()
     assert page.get_by_text("THE FELLOWSHIP OF THE RING", exact=True).count() > 0
-    download = page.get_by_role("link").filter(has_text="movie_titles_").first
-    assert download.count() == 1
+    download = page.locator('a[href*="movie_titles_"]').first
+    assert download.count() == 1, [a.get_attribute("href") for a in page.locator("a").all()]
     response = page.request.get(download.get_attribute("href"))
     assert response.ok and response.body()[:2] == b"PK"
-    (out / "downloaded_titles.zip").write_bytes(response.body())
+    zip_out = out / "downloaded_titles.zip"
+    zip_out.write_bytes(response.body())
+    import zipfile
+    with zipfile.ZipFile(zip_out) as zf:
+        names = set(zf.namelist())
+        for req in ("title_rgba.png", "subtitle_rgba.png", "combined_rgba.png", "title_manifest.json"):
+            assert req in names, names
     (out / "console.json").write_text(json.dumps(errors, ensure_ascii=False, indent=2), encoding="utf-8")
     browser.close()
     assert not errors, errors

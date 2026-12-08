@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 import json
 from dataclasses import asdict, dataclass
@@ -22,6 +23,13 @@ from poster_engine.config import OCRConfig
 from poster_engine.ocr import PosterOCREngine
 from poster_engine.typography.classifier import _BILLING_KEYWORDS, _DIRECTOR_CAST_KEYWORDS, _PROMO_DATE_KEYWORDS
 from poster_engine.typography.title_matting import TitleBoundaryMatter, MATTE_MODEL, MATTE_REVISION
+
+_STUDIO_BRAND_KEYWORDS = re.compile(
+    r"(STUDIOS?|MARVEL|PIXAR|LUCASFILM|DREAMWORKS|DISNEY|A24|LIONSGATE|SEARCHLIGHT|"
+    r"ILLUMINATION|BLUMHOUSE|MGM|NEW\s*LINE|SONY|PRIME\s*VIDEO|APPLE\s*TV|HULU|"
+    r"DC\s*COMICS|FOCUS\s*FEATURES|TRISTAR|ORION|20TH\s*CENTURY|TOHO|影业|出品|发行)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -54,14 +62,16 @@ def restore_flat_ink_support(rgb: np.ndarray, probability: np.ndarray) -> np.nda
     background = probability <= 0.1
     if np.count_nonzero(seeds) < 16 or np.count_nonzero(background) < 16:
         return probability
-    colors = rgb[seeds].astype(np.float32)
-    if np.max(np.percentile(colors, 90, axis=0)-np.percentile(colors, 10, axis=0)) > 30:
+    core = cv2.erode(seeds.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    sample_mask = core if np.count_nonzero(core) >= 16 else seeds
+    colors = rgb[sample_mask].astype(np.float32)
+    if np.max(np.percentile(colors, 90, axis=0) - np.percentile(colors, 10, axis=0)) > 35:
         return probability
     ink = np.median(colors, axis=0)
     backdrop = np.median(rgb[background].astype(np.float32), axis=0)
-    if np.linalg.norm(ink-backdrop) < 120:
+    if np.linalg.norm(ink - backdrop) < 120:
         return probability
-    color_mask = (np.linalg.norm(rgb.astype(np.float32)-ink, axis=2) <= 30).astype(np.uint8)
+    color_mask = (np.linalg.norm(rgb.astype(np.float32) - ink, axis=2) <= 32).astype(np.uint8)
     count, labels = cv2.connectedComponents(color_mask, connectivity=8)
     keep = np.zeros(count, dtype=bool)
     keep[np.unique(labels[seeds & (color_mask > 0)])] = True
@@ -69,6 +79,71 @@ def restore_flat_ink_support(rgb: np.ndarray, probability: np.ndarray) -> np.nda
     result = probability.copy()
     result[keep[labels]] = 1.0
     return result
+
+
+def recover_outer_bevel_support(rgb: np.ndarray, probability: np.ndarray) -> np.ndarray:
+    """Recover a distinct metallic/stroked outer bevel omitted by inner-face segmentation.
+
+    Activates only when a continuous high-contrast rim (Lab Delta-E >= 35 across
+    at least 55% of the perimeter and persisting out to d=2..4 px) surrounds
+    thick display lettering. Flat or non-beveled titles return unchanged.
+    """
+    support = (probability >= 0.5).astype(np.uint8)
+    if np.count_nonzero(support) < 64:
+        return probability
+    dt_in = cv2.distanceTransform(support, cv2.DIST_L2, 3)
+    sw = float(np.percentile(dt_in[support > 0], 75))
+    if sw < 5.0:
+        return probability
+    r_search = int(np.clip(round(sw * 0.8), 5, 14))
+    dt_out = cv2.distanceTransform(1 - support, cv2.DIST_L2, 3)
+    bg_ring = (dt_out >= r_search + 3) & (dt_out <= r_search + 18)
+    if np.count_nonzero(bg_ring) < 64:
+        return probability
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    bg_f = bg_ring.astype(np.float32)
+    sigma = max(8.0, r_search * 1.5)
+    w_blur = cv2.GaussianBlur(bg_f, (0, 0), sigma)
+    bg_lab = np.stack([
+        cv2.GaussianBlur(lab[:, :, c] * bg_f, (0, 0), sigma) / np.maximum(w_blur, 1e-4)
+        for c in range(3)
+    ], axis=2)
+    delta_e = np.linalg.norm(lab - bg_lab, axis=2)
+
+    near = (dt_out >= 1.5) & (dt_out <= 5.5) & (w_blur > 0.05)
+    if not np.any(near) or float(np.mean(delta_e[near] > 35.0)) < 0.55:
+        return probability
+    med_by_d: dict[int, float] = {}
+    for d in range(2, r_search + 1):
+        band = (dt_out >= d - 0.5) & (dt_out < d + 0.5) & (w_blur > 0.05)
+        if np.any(band):
+            med_by_d[d] = float(np.median(delta_e[band]))
+    if not all(med_by_d.get(d, 0.0) >= 35.0 for d in (2, 3, 4)):
+        return probability
+    r_rim = max(d for d, v in med_by_d.items() if v >= 35.0)
+
+    rim_bright = (dt_out > 0) & (dt_out <= r_rim + 1.5) & (delta_e >= 28.0) & (w_blur > 0.02)
+    rim_dil = cv2.dilate(rim_bright.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))) > 0
+    groove = (dt_out > 0) & (dt_out <= 4.0) & rim_dil
+    union = (support > 0) | rim_bright | groove
+    count, labels = cv2.connectedComponents(union.astype(np.uint8), connectivity=8)
+    keep = np.zeros(count, dtype=bool)
+    keep[np.unique(labels[support > 0])] = True
+    keep[0] = False
+    recovered = keep[labels] & (dt_out <= r_rim + 1.5)
+    out = probability.copy()
+    out[recovered & (out < 0.85)] = 0.85
+    return out
+
+
+def merge_tiled_logits(
+    global_logits: np.ndarray, tile_logits: np.ndarray, tile_weight: np.ndarray
+) -> np.ndarray:
+    """Keep sharp native tile contours without letting context-poor tiles erase global strokes."""
+    valid = tile_weight > 0
+    merged = np.where(valid, tile_logits, global_logits)
+    tile_near = cv2.dilate((merged >= 0.0).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    return np.where(valid & (~tile_near), np.maximum(merged, global_logits), merged)
 
 
 def matte_title_crop(rgb: np.ndarray, probability: np.ndarray, radius: int = 2,
@@ -104,15 +179,116 @@ def matte_title_crop(rgb: np.ndarray, probability: np.ndarray, radius: int = 2,
     alpha = np.where(unknown & (denom < 64), support, alpha).astype(np.float32)
     alpha[seeds] = 1.0
     if edge_alpha is not None:
-        alpha = np.clip(edge_alpha,0,1).astype(np.float32).copy()
+        alpha = np.clip(edge_alpha, 0, 1).astype(np.float32).copy()
         alpha[inside] = 1.0
     alpha[alpha < 1 / 255] = 0
     a = alpha[:, :, None]
-    recovered = np.clip((image - (1 - a) * background) / np.maximum(a, 0.05), 0, 255)
-    foreground = np.where((alpha >= 0.98)[:, :, None], image, recovered)
+    # Bleed foreground color from final opaque ink (captures colored outlines
+    # such as STAR WARS yellow rims rather than only inner letter fills), and
+    # regularize low-alpha unmixing to prevent 20x noise speckles on textured backdrops.
+    opaque_fg = alpha >= 0.90
+    fg_prior = bleed_foreground_colors_distance_transform(
+        rgb, opaque_fg if np.any(opaque_fg) else seeds, 16
+    )
+    recovered = np.clip((image - (1 - a) * background) / np.maximum(a, 0.20), 0, 255)
+    w_rec = np.clip((alpha - 0.25) / 0.55, 0.0, 1.0)[:, :, None]
+    unmixed = w_rec * recovered + (1.0 - w_rec) * fg_prior
+    foreground = np.where((alpha >= 0.98)[:, :, None], image, unmixed)
     # Bleed only fully transparent pixels. Never overwrite an existing soft edge.
     bled = bleed_foreground_colors_distance_transform(foreground, alpha > 0, 8)
     return np.concatenate([np.rint(bled).astype(np.uint8), np.rint(alpha * 255).astype(np.uint8)[:, :, None]], axis=2)
+
+
+def classify_title_ocr_exclusions(
+    role: str,
+    target_text: str,
+    region_box: tuple[int, int, int, int],
+    ocr_items: list[tuple[str, tuple[int, int, int, int]]],
+    image_shape: tuple[int, int],
+) -> tuple[list[dict[str, Any]], list[tuple[int, int, int, int]], list[tuple[int, int, int, int]], np.ndarray]:
+    """Classify local OCR boxes as title-matching vs excluded studio/billing/credit lines."""
+    normalize = lambda text: "".join(c for c in text.casefold() if c.isalnum())
+    h, w = image_shape
+    x0, y0, x1, y1 = region_box
+    region_h = max(1, y1 - y0)
+    target = normalize(target_text)
+    target_words = {normalize(w) for w in target_text.split() if normalize(w)}
+    covered_text = np.zeros(len(target), dtype=bool)
+    rows: list[dict[str, Any]] = []
+    matches: list[tuple[int, int, int, int]] = []
+    label_excluded_boxes: list[tuple[int, int, int, int]] = []
+
+    for raw_text, box in ocr_items:
+        text = normalize(raw_text)
+        min_len = min(len(target), 4) if role == "subtitle" else 2
+        belongs = bool(text) and (
+            text == target
+            or (len(text) >= min_len and text in target)
+            or (role == "subtitle" and len(text) >= 2 and text in target_words)
+        )
+        if belongs and text in target:
+            offset = target.index(text)
+            covered_text[offset : offset + len(text)] = True
+        center_x, center_y = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+        inside_logo = x0 <= center_x < x1 and y0 <= center_y < y1
+        non_title_label = any(
+            pattern.search(raw_text)
+            for pattern in (_BILLING_KEYWORDS, _DIRECTOR_CAST_KEYWORDS, _PROMO_DATE_KEYWORDS, _STUDIO_BRAND_KEYWORDS)
+        )
+        exclude = not belongs and (role == "subtitle" or not inside_logo or non_title_label)
+        rows.append({
+            "text": raw_text,
+            "bbox_xyxy": box,
+            "matches_title_text": belongs,
+            "excluded": exclude,
+            "non_title_label": non_title_label,
+        })
+        if belongs:
+            matches.append(box)
+        elif non_title_label:
+            label_excluded_boxes.append(box)
+
+    # Propagate studio/credit exclusion along the same horizontal small-text line
+    # (e.g. split logos like "MARVEL" + "LSTUDIOS" or "WALT" + "DISNEY").
+    if role == "title" and label_excluded_boxes:
+        for row in rows:
+            if row["matches_title_text"] or row["excluded"]:
+                continue
+            bx0, by0, bx1, by1 = row["bbox_xyxy"]
+            bh = max(1, by1 - by0)
+            if bh > region_h * 0.35:
+                continue
+            bc_y = (by0 + by1) / 2
+            for ex0, ey0, ex1, ey1 in label_excluded_boxes:
+                eh = max(1, ey1 - ey0)
+                ec_y = (ey0 + ey1) / 2
+                h_gap = max(0, max(bx0 - ex1, ex0 - bx1))
+                if abs(bc_y - ec_y) <= eh * 0.4 and 0.5 <= bh / eh <= 1.8 and h_gap <= eh * 1.5:
+                    row["excluded"] = True
+                    row["excluded_by_label_line"] = True
+                    break
+
+    rejected: list[tuple[int, int, int, int]] = []
+    for row in rows:
+        if not row["excluded"]:
+            continue
+        bx0, by0, bx1, by1 = row["bbox_xyxy"]
+        # Expand excluded studio/credit boxes slightly to remove thin decorative
+        # rules above/below badges (e.g. MARVEL STUDIOS), without encroaching on matches.
+        if role == "title" and (row.get("non_title_label") or row.get("excluded_by_label_line")):
+            pad_ex = max(4, round((by1 - by0) * 0.14))
+            cand = (max(0, bx0 - pad_ex), max(0, by0 - pad_ex), min(w, bx1 + pad_ex), min(h, by1 + pad_ex))
+            overlaps_match = any(
+                max(cand[0], mx0) < min(cand[2], mx1) and max(cand[1], my0) < min(cand[3], my1)
+                for mx0, my0, mx1, my1 in matches
+            )
+            rejected.append((bx0, by0, bx1, by1) if overlaps_match else cand)
+        else:
+            rejected.append((bx0, by0, bx1, by1))
+        row.pop("non_title_label", None)
+    for row in rows:
+        row.pop("non_title_label", None)
+    return rows, matches, rejected, covered_text
 
 
 class MovieTitleEngine:
@@ -128,7 +304,6 @@ class MovieTitleEngine:
         Natural-language transcription matching is explicitly whitespace and
         punctuation insensitive. JSON keys and identifiers are never inferred.
         """
-        normalize = lambda text: "".join(c for c in text.casefold() if c.isalnum())
         h, w = rgb.shape[:2]
         aligned, exclusions, evidence = [], [], []
         for region in regions:
@@ -143,34 +318,17 @@ class MovieTitleEngine:
                                                    enable_title_band_rescue=False))
             if ocr.error:
                 raise RuntimeError(ocr.error)
-            target = normalize(region.text)
-            matches, rejected = [], []
-            covered_text = np.zeros(len(target), dtype=bool)
-            rows = []
+            ocr_items: list[tuple[str, tuple[int, int, int, int]]] = []
             for item in ocr.boxes:
                 bx0, by0, bx1, by1 = item["bbox_xyxy"]
                 if bx0 >= cw or by0 >= ch or not item["recognition_ok"]:
                     continue
                 box = (max(cx0, round(bx0+cx0)-2), max(cy0, round(by0+cy0)-2),
                        min(cx1, round(bx1+cx0)+2), min(cy1, round(by1+cy0)+2))
-                text = normalize(item["text"])
-                belongs = len(text) >= (4 if region.role == "subtitle" else 2) and text in target
-                if belongs:
-                    offset = target.index(text)
-                    covered_text[offset:offset+len(text)] = True
-                # Stylized logo transcription is often wrong even when the box
-                # is correct. Never erase logo pixels merely because OCR disagrees.
-                center_x, center_y = (box[0]+box[2])/2, (box[1]+box[3])/2
-                inside_logo = x0 <= center_x < x1 and y0 <= center_y < y1
-                non_title_label = any(pattern.search(item["text"]) for pattern in
-                                      (_BILLING_KEYWORDS, _DIRECTOR_CAST_KEYWORDS, _PROMO_DATE_KEYWORDS))
-                exclude = not belongs and (region.role == "subtitle" or not inside_logo or non_title_label)
-                rows.append({"text": item["text"], "bbox_xyxy": box,
-                             "matches_title_text": belongs, "excluded": exclude})
-                if belongs:
-                    matches.append(box)
-                elif exclude:
-                    rejected.append(box)
+                ocr_items.append((item["text"], box))
+            rows, matches, rejected, covered_text = classify_title_ocr_exclusions(
+                region.role, region.text, (x0, y0, x1, y1), ocr_items, (h, w)
+            )
             if region.role == "subtitle":
                 # A broad visual-language box often includes the first billing
                 # line. Require actual OCR evidence for the visible subtitle.
@@ -241,9 +399,10 @@ class MovieTitleEngine:
             window = _cosine_window_2d(y1 - y0, x1 - x0)
             acc[y0:y1, x0:x1] += tile_logits * window
             weight[y0:y1, x0:x1] += window
-        # Replace coarse masks where native detail is available; do not union
-        # broad global halos back into sharp local contours.
-        logits = np.where(weight > 0, acc / np.maximum(weight, 1e-6), logits)
+        # Keep sharp native tile contours without letting context-poor tiles
+        # erase letters/strokes that the full-title crop already detected.
+        tile_logits = acc / np.maximum(weight, 1e-6)
+        logits = merge_tiled_logits(logits, tile_logits, weight)
         return self.segmenter._sigmoid_np(logits), len(boxes)
 
     def extract(self, rgb: np.ndarray) -> TitleExtraction:
@@ -288,10 +447,15 @@ class MovieTitleEngine:
                 x0, y0, x1, y1 = region.bbox_xyxy
                 crop = rgb[y0:y1, x0:x1]
                 prob = restore_flat_ink_support(crop, prob)
-                edge_alpha = matter.predict(crop, prob)
-                for bx0,by0,bx1,by1 in rejected:
-                    edge_alpha[max(0,by0-y0):max(0,min(y1,by1)-y0),
-                               max(0,bx0-x0):max(0,min(x1,bx1)-x0)] = 0
+                if region.role == "title":
+                    prob = recover_outer_bevel_support(crop, prob)
+                for bx0, by0, bx1, by1 in rejected:
+                    prob[max(0, by0 - y0) : max(0, min(y1, by1) - y0),
+                         max(0, bx0 - x0) : max(0, min(x1, bx1) - x0)] = 0
+                edge_alpha = matter.predict(crop, prob, bbox_xyxy=(x0, y0, x1, y1), full_rgb=rgb)
+                for bx0, by0, bx1, by1 in rejected:
+                    edge_alpha[max(0, by0 - y0) : max(0, min(y1, by1) - y0),
+                               max(0, bx0 - x0) : max(0, min(x1, bx1) - x0)] = 0
                 layers[region.role][y0:y1, x0:x1] = matte_title_crop(
                     crop, prob, self.profile.boundary_radius, edge_alpha=edge_alpha,
                 )

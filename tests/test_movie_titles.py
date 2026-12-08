@@ -244,7 +244,13 @@ class MovieTitleContracts(unittest.TestCase):
         g_dune = [TitleRegion("title", "DUNE", (351, 1464, 1281, 1628))]
         z_dune = [TitleRegion("title", "DUNE", (354, 1496, 1220, 1620))]
         m_dune = merge_global_and_zoom_regions(g_dune, z_dune)
-        self.assertEqual(m_dune[0].bbox_xyxy, (351, 1496, 1281, 1620))
+        self.assertEqual(m_dune[0].bbox_xyxy, (351, 1464, 1281, 1628))
+
+        # Perfect Blue pattern: zoom severely shrank y1 of condensed title without subtitle.
+        g_pb = [TitleRegion("title", "PERFECT BLUE", (38, 846, 654, 949))]
+        z_pb = [TitleRegion("title", "PERFECT BLUE", (46, 845, 638, 917))]
+        m_pb = merge_global_and_zoom_regions(g_pb, z_pb)
+        self.assertEqual(m_pb[0].bbox_xyxy, (38, 845, 654, 949))
 
     def test_non_subtitle_credits_and_taglines_are_dropped_without_harming_real_subtitles(self):
         regions = [

@@ -58,15 +58,6 @@ def merge_global_and_zoom_regions(
 
     titles = [r for r in zoom_regions if r.role == "title"] or [r for r in global_regions if r.role == "title"]
     global_titles = [r for r in global_regions if r.role == "title"]
-    # If the zoom pass shrank the horizontal span of the same title, preserve
-    # the wider horizontal extent seen in the global pass so edge glyphs aren't clipped.
-    if len(titles) == 1 and len(global_titles) == 1:
-        zt, gt = titles[0], global_titles[0]
-        if normalize(zt.text) == normalize(gt.text) and overlap_ratio(zt.bbox_xyxy, gt.bbox_xyxy) >= 0.5:
-            zx0, zy0, zx1, zy1 = zt.bbox_xyxy
-            gx0, _, gx1, _ = gt.bbox_xyxy
-            titles = [TitleRegion("title", zt.text, (min(zx0, gx0), zy0, max(zx1, gx1), zy1))]
-
     subtitles = [r for r in zoom_regions if r.role == "subtitle"] or [r for r in global_regions if r.role == "subtitle"]
     title_norms = [normalize(t.text) for t in titles]
     filtered_subs: list[TitleRegion] = []
@@ -82,6 +73,23 @@ def merge_global_and_zoom_regions(
                 break
         if not duplicate:
             filtered_subs.append(sub)
+
+    # If the zoom pass shrank the horizontal span of the same title, preserve
+    # the wider horizontal extent seen in the global pass so edge glyphs aren't clipped.
+    # When there is no subtitle underneath and zoom severely shrank height (< 85%),
+    # also preserve the global vertical extent (e.g. tall condensed titles like PERFECT BLUE).
+    if len(titles) == 1 and len(global_titles) == 1:
+        zt, gt = titles[0], global_titles[0]
+        if normalize(zt.text) == normalize(gt.text) and overlap_ratio(zt.bbox_xyxy, gt.bbox_xyxy) >= 0.5:
+            zx0, zy0, zx1, zy1 = zt.bbox_xyxy
+            gx0, gy0, gx1, gy1 = gt.bbox_xyxy
+            nx0, nx1 = min(zx0, gx0), max(zx1, gx1)
+            if not filtered_subs and (zy1 - zy0) < 0.85 * max(1, gy1 - gy0):
+                ny0, ny1 = min(zy0, gy0), max(zy1, gy1)
+            else:
+                ny0, ny1 = zy0, zy1
+            titles = [TitleRegion("title", zt.text, (nx0, ny0, nx1, ny1))]
+
     return titles + filtered_subs
 
 

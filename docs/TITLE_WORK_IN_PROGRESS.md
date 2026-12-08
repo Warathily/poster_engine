@@ -14,24 +14,28 @@
 - **高清分块与断笔修复（`title_engine.py`）**：新增 `merge_tiled_logits`，保留分块边缘锐度的同时不再让缺乏语境的局部块抹掉全标题裁剪已确认的笔画；`restore_flat_ink_support` 改为在腐蚀核心采样颜色分布，彻底修复 `DARK` 首字母 `D` 左侧竖笔缺失；低 Alpha 前景反解引入向确定前景色的平滑正则，消除复杂纹理背景下的彩色噪点。
 - **金属/描边外框恢复（`recover_outer_bevel_support`）**：基于 Lab 色差径向剖面严格门控（要求外环 `d=2..4` 中位色差 ≥ 35 且周长覆盖 ≥ 55%），对《复仇者联盟》等 3D 金属描边主标题恢复金色外描边，同时不在纯色/无描边标题上误触发。
 - **片厂标识与短副标题对齐修复（`classify_title_ocr_exclusions`）**：补充常见片厂/发行商关键词（`STUDIOS?` 等）及同行小字联动排除，彻底清除《复仇者联盟》上方 `MARVEL STUDIOS`（0 px 残留）；同时放行精确匹配或独立词匹配的短副标题（修复 `Breaking Bad` 的 `Bad` 及 `THE WANDERING EARTH` 中的 `THE` 因长度 `< 4` 被误拒的问题）。
+- **语义后处理优化（第二轮，基于全量 30 张实测）**：
+  - `merge_global_and_zoom_regions`（`title_locator.py`）：全局与放大结果合并时去重同名/高重叠的重复 `subtitle`（修复《重庆森林》主副重复），并在同一主标题放大收紧水平跨度时保留全局更宽的 `x0..x1`（结合宽标题按宽度 4% 水平安全边距，完整恢复《沙丘》右侧字母 `E`）。
+  - `filter_non_subtitle_regions`（`title_engine.py`）：过滤模型误标为 `subtitle` 的导演署名、宣传语与片厂标语（修复《盗梦空间》`FROM THE DIRECTOR OF THE DARK KNIGHT`、《荒野猎人》`INSPIRED BY TRUE EVENTS`、《楚门的世界》`THE STORY OF A LIFETIME`），并确保被丢弃的误标框若与未排除的主标题 OCR 框重叠时绝不裁伤主标题。
+  - 拱形/宽框内无关小字剔除（`classify_title_ocr_exclusions`）：当主标题 OCR 覆盖率 ≥ 80% 时，剔除框内不与同尺度主标题碰撞的独立小字（彻底清除《布达佩斯大饭店》拱形标题框内全部 10 条演员/角色名）。
 
 ## 实际验证结果（2026-12-08 续测）
 
-- **单元测试**：`F:\CondaEnvs\poster_engine_venv\Scripts\python.exe -m unittest discover -s tests -v` — **13 项全部通过（0 失败）**。新增覆盖片厂同行排除、分块断笔保留、外描边恢复门控、低 Alpha 抗彩噪、短副标题核验。
-- **4 张核心 GPU 回归（含像素级视觉断言）**：`scripts/verify_movie_titles.py` — **4/4 通过**，并人工逐张复核最新 `title_closeup.png`：
-  - `02_lotr_fellowship`（52.4s）：主副标题转录准确，宣传语/演员表 0 混入，副标题背景透明干净（无黑底方框）。
+- **单元测试**：`F:\CondaEnvs\poster_engine_venv\Scripts\python.exe -m unittest discover -s tests -v` — **16 项全部通过（0 失败）**。新增覆盖片厂同行排除、分块断笔保留、外描边恢复门控、低 Alpha 抗彩噪、短副标题核验、主副去重与宽标题跨度保留、伪副标题过滤、拱形框内小字剔除。
+- **4 张核心 GPU 回归（含像素级视觉断言）**：`scripts/verify_movie_titles.py` — **4/4 通过**（二轮优化后复跑仍 4/4 零退化），并人工逐张复核最新 `title_closeup.png`：
+  - `02_lotr_fellowship`（53.1s）：主副标题转录准确，宣传语/演员表 0 混入，副标题背景透明干净（无黑底方框）。
   - `04_dark`（~48s）：`D` 左侧竖笔完整恢复，边缘清晰无彩噪。
-  - `07_avengers_endgame`（45.8s）：`MARVEL STUDIOS` 残留 `0 px`，金色金属外描边完整恢复（保留 16,958 px 暖金属边缘像素），`ENDGAME` 清晰无底栏演职员表。
-  - `08_star_wars_force_awakens`（48.5s）：`STAR WARS` 黄色外描边在黑底 `WARS` 区域召回率 `99.88%`（22,984/23,012），`THE FORCE AWAKENS` 清晰完整。
-- **扩展 6 张跨类型/多语种泛化抽测**（输出在本机 `outputs/title_validation/generalization/`）：
-  - `11_spirited_away`（日文手写体 `千と千尋の神隠し`）、`24_dark_knight`（`THE DARK KNIGHT`）、`30_breaking_bad`（修复短副标题后 `Breaking` + `Bad`）、`05_wandering_earth`（书法 `流浪地球` + 英文副标题）均正常提取且边缘干净。
-  - `06_dune` 与 `17_akira` 抠图质量干净，但 Qwen3-VL-2B 对宽间距/艺术字右边界估计偏紧，最右侧字符边缘存在轻微裁切（`DUNE` 的 `E` 右端、`AKIRA` 末位 `A` 右侧）。
+  - `07_avengers_endgame`（47.3s）：`MARVEL STUDIOS` 残留 `0 px`，金色金属外描边完整恢复（保留 16,958 px 暖金属边缘像素），`ENDGAME` 清晰无底栏演职员表。
+  - `08_star_wars_force_awakens`（49.3s）：`STAR WARS` 黄色外描边在黑底 `WARS` 区域召回率 `99.88%`（22,984/23,012），`THE FORCE AWAKENS` 清晰完整。
+- **全量 30 张测试集实测与二轮复测**（输出在本机 `outputs/title_validation/generalization/`、`remaining_20/`、`retest_phase2/`）：
+  - 全量 30 张全部完成 GPU 实测并逐张视觉核验：**28/30 成功导出**，**26/30 视觉效果干净可用**。
+  - 第二轮复测 7/7 受影响海报全部成功：`21_grand_budapest`（拱形框内 10 条演员/角色名 100% 清除）、`06_dune`（右侧字母 `E` 完整恢复）、`22_inception`（移除导演署名）、`27_revenant`（移除 `INSPIRED BY TRUE EVENTS`）、`18_chungking_express`（消除重复副标题）、`29_truman_show`（过滤伪宣传语并完整导出 `the TRUMAN show`）、`17_akira`（右侧跨度明显加宽）。
 - **真实 Chrome 浏览器端到端测试**：启动更新后的实验室于 `127.0.0.1:7861`，执行 `tests/title_ui_smoke.py` — **全流程通过（console errors: 0）**。验证第 5 页签点击、实时提取、界面主副标题表格与预览渲染、以及实际下载 ZIP（2.6 MB，含 `title_rgba.png`、`subtitle_rgba.png`、`combined_rgba.png`、`title_manifest.json`）。截图与记录保存在 `outputs/title_validation/browser/`。
 
-## 仍需注意的边界（非阻塞但诚实记录）
+## 仍需注意的边界（诚实记录）
 
-1. 宽间距或高风格化标题（如抽测中的 `06_dune`、`17_akira`）偶发语义定位框右边界略紧导致最末字母边缘轻微裁切；后续可结合 Hi-SAM 连通分量在安全水平边距内做标题框自适应外扩。
-2. 当前已完成 4 张核心回归 + 6 张跨类抽测（共 10 张海报），尚未对全部 30 张测试集跑完逐张人工视觉验收。
+1. 极端低分辨率海报（`14_your_name`，仅 `413×568`）与 1927 复古斜排艺术字（`25_metropolis`）因局部 OCR 无法读取过小或大倾角副标题而按设计安全中止导出。
+2. 字体内部嵌有人脸插画的极端设计（`16_shining` 的字母 `T`）以及 Qwen3-VL-2B 对部分日文极窄边缘框的轻微偏差（`17_akira` 最右端几像素、`29_truman_show` 底部边缘偏紧）仍属于视觉模型固有边界。
 
 ## 复现命令
 

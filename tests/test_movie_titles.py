@@ -14,11 +14,16 @@ from poster_engine.typography.title_engine import (
     MovieTitleEngine,
     TitleExtraction,
     classify_title_ocr_exclusions,
+    filter_non_subtitle_regions,
     matte_title_crop,
     merge_tiled_logits,
     recover_outer_bevel_support,
 )
-from poster_engine.typography.title_locator import TitleRegion, parse_title_regions
+from poster_engine.typography.title_locator import (
+    TitleRegion,
+    merge_global_and_zoom_regions,
+    parse_title_regions,
+)
 
 
 class MovieTitleContracts(unittest.TestCase):
@@ -221,6 +226,57 @@ class MovieTitleContracts(unittest.TestCase):
         fringe = rgba[19, 25:95, :3].astype(np.int32)
         chroma = fringe.max(axis=1) - fringe.min(axis=1)
         self.assertLess(int(chroma.max()), 35)
+
+    def test_merge_global_and_zoom_deduplicates_subtitle_and_keeps_wide_title_span(self):
+        # Chungking Express pattern: zoom promotes subtitle to title, must not duplicate.
+        global_regs = [
+            TitleRegion("title", "林林", (200, 200, 360, 360)),
+            TitleRegion("subtitle", "CHUNGKING EXPRESS", (245, 556, 382, 578)),
+        ]
+        zoom_regs = [TitleRegion("title", "CHUNGKING EXPRESS", (213, 548, 390, 581))]
+        merged = merge_global_and_zoom_regions(global_regs, zoom_regs)
+        self.assertEqual([(r.role, r.text) for r in merged], [("title", "CHUNGKING EXPRESS")])
+
+        # Dune pattern: zoom shrank x1 of same title, union preserves full horizontal span.
+        g_dune = [TitleRegion("title", "DUNE", (351, 1464, 1281, 1628))]
+        z_dune = [TitleRegion("title", "DUNE", (354, 1496, 1220, 1620))]
+        m_dune = merge_global_and_zoom_regions(g_dune, z_dune)
+        self.assertEqual(m_dune[0].bbox_xyxy, (351, 1496, 1281, 1620))
+
+    def test_non_subtitle_credits_and_taglines_are_dropped_without_harming_real_subtitles(self):
+        regions = [
+            TitleRegion("title", "INCEPTION", (271, 1617, 1113, 1724)),
+            TitleRegion("subtitle", "FROM THE DIRECTOR OF THE DARK KNIGHT", (359, 1723, 1046, 1748)),
+            TitleRegion("subtitle", "INSPIRED BY TRUE EVENTS", (735, 2539, 1794, 2620)),
+            TitleRegion("subtitle", "THE STORY OF A LIFETIME", (120, 725, 458, 764)),
+            TitleRegion("subtitle", "THE FELLOWSHIP OF THE RING", (362, 1497, 846, 1531)),
+            TitleRegion("subtitle", "ENDGAME", (657, 2303, 1410, 2394)),
+        ]
+        kept, dropped = filter_non_subtitle_regions(regions)
+        self.assertEqual([r.text for r in kept], ["INCEPTION", "THE FELLOWSHIP OF THE RING", "ENDGAME"])
+        self.assertEqual(len(dropped), 3)
+
+    def test_arched_title_excludes_interior_small_cast_once_title_is_verified(self):
+        rows, matches, rejected, _ = classify_title_ocr_exclusions(
+            "title",
+            "THE GRAND BUDAPEST HOTEL",
+            (50, 40, 960, 300),
+            [
+                ("THE", (482, 41, 554, 84)),
+                ("GRA ND", (40, 120, 290, 299)),
+                ("BUD APEST", (293, 77, 762, 195)),
+                ("HOTEL", (756, 134, 977, 302)),
+                ("RALPH FIENNES", (425, 162, 589, 184)),
+                ("EDWARD NORTON", (552, 199, 723, 222)),
+            ],
+            (1500, 1013),
+        )
+        by_text = {r["text"]: r["excluded"] for r in rows}
+        self.assertEqual(len(matches), 4)
+        self.assertFalse(by_text["BUD APEST"])
+        self.assertTrue(by_text["RALPH FIENNES"])
+        self.assertTrue(by_text["EDWARD NORTON"])
+        self.assertEqual(len(rejected), 2)
 
 
 if __name__ == "__main__":

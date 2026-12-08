@@ -40,6 +40,51 @@ class TitleRegion:
     bbox_xyxy: tuple[int, int, int, int]
 
 
+def merge_global_and_zoom_regions(
+    global_regions: list[TitleRegion], zoom_regions: list[TitleRegion]
+) -> list[TitleRegion]:
+    """Combine global and zoomed detections without duplicating roles or clipping wide titles."""
+    normalize = lambda s: "".join(c for c in s.casefold() if c.isalnum())
+
+    def overlap_ratio(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
+        ix = max(0, min(a[2], b[2]) - max(a[0], b[0]))
+        iy = max(0, min(a[3], b[3]) - max(a[1], b[1]))
+        inter = ix * iy
+        if inter <= 0:
+            return 0.0
+        area_a = max(1, (a[2] - a[0]) * (a[3] - a[1]))
+        area_b = max(1, (b[2] - b[0]) * (b[3] - b[1]))
+        return inter / min(area_a, area_b)
+
+    titles = [r for r in zoom_regions if r.role == "title"] or [r for r in global_regions if r.role == "title"]
+    global_titles = [r for r in global_regions if r.role == "title"]
+    # If the zoom pass shrank the horizontal span of the same title, preserve
+    # the wider horizontal extent seen in the global pass so edge glyphs aren't clipped.
+    if len(titles) == 1 and len(global_titles) == 1:
+        zt, gt = titles[0], global_titles[0]
+        if normalize(zt.text) == normalize(gt.text) and overlap_ratio(zt.bbox_xyxy, gt.bbox_xyxy) >= 0.5:
+            zx0, zy0, zx1, zy1 = zt.bbox_xyxy
+            gx0, _, gx1, _ = gt.bbox_xyxy
+            titles = [TitleRegion("title", zt.text, (min(zx0, gx0), zy0, max(zx1, gx1), zy1))]
+
+    subtitles = [r for r in zoom_regions if r.role == "subtitle"] or [r for r in global_regions if r.role == "subtitle"]
+    title_norms = [normalize(t.text) for t in titles]
+    filtered_subs: list[TitleRegion] = []
+    for sub in subtitles:
+        sn = normalize(sub.text)
+        duplicate = False
+        for t, tn in zip(titles, title_norms):
+            if sn and sn == tn:
+                duplicate = True
+                break
+            if overlap_ratio(sub.bbox_xyxy, t.bbox_xyxy) >= 0.75 and (sn in tn or tn in sn):
+                duplicate = True
+                break
+        if not duplicate:
+            filtered_subs.append(sub)
+    return titles + filtered_subs
+
+
 def parse_title_regions(raw: str, width: int, height: int) -> list[TitleRegion]:
     """Accept the declared schema only; duplicate same-role regions are errors."""
     payload = raw.strip()
@@ -138,7 +183,7 @@ class MovieTitleLocator:
             zoom.thumbnail((1008,1008), Image.Resampling.LANCZOS)
             messages = [{"role": "user", "content": [
                 {"type": "image", "image": zoom},
-                {"type": "text", "text": PROMPT + "\nThis is a zoomed movie-title crop. Carefully check for a SMALL sequel subtitle between or below the large logo lines. Coordinates refer to this crop only."},
+                {"type": "text", "text": PROMPT + "\nThis is a zoomed movie-title crop. Carefully check for a SMALL sequel subtitle between or below the large logo lines. Do NOT label taglines (e.g. 'INSPIRED BY TRUE EVENTS', 'THE STORY OF A LIFETIME') or director/studio credits (e.g. 'FROM THE DIRECTOR OF...') as subtitle. Coordinates refer to this crop only."},
             ]}]
             del inputs, generated
             inputs = processor.apply_chat_template(messages, tokenize=True, add_generation_prompt=True,
@@ -153,12 +198,9 @@ class MovieTitleLocator:
                 raise ValueError(f"标题放大核验失败：{exc}; 模型原文：{raw}") from exc
             zoom_regions = [TitleRegion(r.role, r.text, (r.bbox_xyxy[0]+left, r.bbox_xyxy[1]+top,
                        r.bbox_xyxy[2]+left, r.bbox_xyxy[3]+top)) for r in local]
-            # A second pass must not silently delete a subtitle already visible
-            # in the global pass; local OCR will verify either scale's text.
-            regions = []
-            for role in ("title", "subtitle"):
-                chosen = [r for r in zoom_regions if r.role == role]
-                regions.extend(chosen or [r for r in global_regions if r.role == role])
+            # A second pass must not silently delete a real subtitle already visible
+            # in the global pass, nor duplicate the main title as a subtitle.
+            regions = merge_global_and_zoom_regions(global_regions, zoom_regions)
             return regions, {"model_id": MODEL_ID, "revision": MODEL_REVISION,
                              "quantization": "nf4_double_quant_fp16",
                              "global_raw_response": global_raw, "zoom_box_xyxy": [left,top,right,bottom],

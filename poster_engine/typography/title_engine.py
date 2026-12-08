@@ -31,6 +31,43 @@ _STUDIO_BRAND_KEYWORDS = re.compile(
     re.IGNORECASE,
 )
 
+_TAGLINE_SUBTITLE_KEYWORDS = re.compile(
+    r"(FROM\s+THE\s+(DIRECTOR|CREATORS?|MAKERS?|STUDIO|PRODUCERS?)\s+OF|"
+    r"INSPIRED\s+BY\s+(A\s+|THE\s+)?(TRUE|ACTUAL)|BASED\s+ON\s+(A\s+|THE\s+)?(TRUE|ACTUAL)|"
+    r"A\s+TRUE\s+STORY|THE\s+(TRUE\s+)?STORY\s+OF\s+A\s+LIFETIME|A\s+LEGEND\s+COMES\s+TO\s+LIFE|"
+    r"ONLY\s+IN\s+THEAT|COMING\s+TO\s+THEAT|THIS\s+(SUMMER|WINTER|FALL|SPRING|CHRISTMAS|HOLIDAY)|"
+    r"WINNER\s+OF\s+\d+|OFFICIAL\s+SELECTION|ACADEMY\s+AWARD)",
+    re.IGNORECASE,
+)
+
+
+def is_non_subtitle_text(text: str) -> bool:
+    """Return True when a model-labeled subtitle is actually a credit, promo, or tagline."""
+    return any(
+        pattern.search(text)
+        for pattern in (
+            _BILLING_KEYWORDS,
+            _DIRECTOR_CAST_KEYWORDS,
+            _PROMO_DATE_KEYWORDS,
+            _STUDIO_BRAND_KEYWORDS,
+            _TAGLINE_SUBTITLE_KEYWORDS,
+        )
+    )
+
+
+def filter_non_subtitle_regions(
+    regions: list[TitleRegion],
+) -> tuple[list[TitleRegion], list[TitleRegion]]:
+    """Drop credit/tagline regions misclassified as subtitles while preserving valid titles."""
+    kept: list[TitleRegion] = []
+    dropped: list[TitleRegion] = []
+    for region in regions:
+        if region.role == "subtitle" and is_non_subtitle_text(region.text):
+            dropped.append(region)
+        else:
+            kept.append(region)
+    return kept, dropped
+
 
 @dataclass(frozen=True)
 class TitleProfile:
@@ -268,6 +305,33 @@ def classify_title_ocr_exclusions(
                     row["excluded_by_label_line"] = True
                     break
 
+    # When OCR has already verified nearly the entire main title (e.g. arched
+    # titles like THE GRAND BUDAPEST HOTEL), small unrelated readable text
+    # trapped inside the arch's bounding rectangle (such as cast lists) is safe
+    # to exclude as long as it does not overlap any verified title token.
+    if role == "title" and matches and len(covered_text) > 0 and float(np.mean(covered_text)) >= 0.80:
+        median_match_h = float(np.median([mb[3] - mb[1] for mb in matches]))
+        for row in rows:
+            if row["matches_title_text"] or row["excluded"]:
+                continue
+            text = normalize(row["text"])
+            if len(text) < 4:
+                continue
+            bx0, by0, bx1, by1 = row["bbox_xyxy"]
+            bh = max(1, by1 - by0)
+            # Only treat overlap with a comparable-height match box as a collision;
+            # arched/curved title boxes (>= 2.8x taller) have concave pockets that
+            # enclose separate cast/credit lines underneath the arch.
+            overlaps_same_scale_match = any(
+                max(bx0, mx0) < min(bx1, mx1)
+                and max(by0, my0) < min(by1, my1)
+                and (my1 - my0) < bh * 2.8
+                for mx0, my0, mx1, my1 in matches
+            )
+            if not overlaps_same_scale_match and bh <= median_match_h * 0.45 and bh <= region_h * 0.25:
+                row["excluded"] = True
+                row["excluded_as_interior_small_text"] = True
+
     rejected: list[tuple[int, int, int, int]] = []
     for row in rows:
         if not row["excluded"]:
@@ -305,7 +369,14 @@ class MovieTitleEngine:
         punctuation insensitive. JSON keys and identifiers are never inferred.
         """
         h, w = rgb.shape[:2]
+        regions, dropped_subs = filter_non_subtitle_regions(regions)
+        dropped_sub_boxes = [r.bbox_xyxy for r in dropped_subs]
         aligned, exclusions, evidence = [], [], []
+        if dropped_subs:
+            evidence.append({
+                "role": "dropped_non_subtitle",
+                "regions": [{"text": r.text, "bbox_xyxy": list(r.bbox_xyxy)} for r in dropped_subs],
+            })
         for region in regions:
             x0, y0, x1, y1 = region.bbox_xyxy
             pad = max(16, round((y1 - y0) * 0.35))
@@ -356,9 +427,25 @@ class MovieTitleEngine:
                 box = (min(b[0] for b in matches), min(b[1] for b in matches),
                        max(b[2] for b in matches), max(b[3] for b in matches))
             else:
-                # Keep logo flourishes beyond approximate semantic boundaries.
-                margin = max(8, round((y1-y0) * 0.15))
-                box = (max(0,x0-margin), max(0,y0-margin), min(w,x1+margin), min(h,y1+margin))
+                # Keep logo flourishes beyond approximate semantic boundaries;
+                # wide flat titles need proportional horizontal breathing room.
+                margin_y = max(8, round((y1 - y0) * 0.15))
+                margin_x = max(margin_y, round((x1 - x0) * 0.04))
+                box = (max(0, x0 - margin_x), max(0, y0 - margin_y), min(w, x1 + margin_x), min(h, y1 + margin_y))
+                if dropped_sub_boxes:
+                    protected_boxes = [r["bbox_xyxy"] for r in rows if not r["excluded"]]
+                    safe_dropped = []
+                    for db in dropped_sub_boxes:
+                        ix = max(0, min(db[2], x1) - max(db[0], x0))
+                        iy = max(0, min(db[3], y1) - max(db[1], y0))
+                        db_area = max(1, (db[2] - db[0]) * (db[3] - db[1]))
+                        overlaps_protected = any(
+                            max(db[0], mx0) < min(db[2], mx1) and max(db[1], my0) < min(db[3], my1)
+                            for mx0, my0, mx1, my1 in protected_boxes
+                        )
+                        if not overlaps_protected and (ix * iy) / db_area < 0.35:
+                            safe_dropped.append(db)
+                    rejected = rejected + safe_dropped
             aligned.append(TitleRegion(region.role, region.text, box))
             exclusions.append(rejected)
             evidence.append({"role": region.role, "local_ocr": rows})

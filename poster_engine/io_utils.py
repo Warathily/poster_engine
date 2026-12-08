@@ -29,6 +29,14 @@ def read_image_rgb(path: Path) -> np.ndarray:
         return np.asarray(rgb, dtype=np.uint8)
 
 
+def read_image_rgba(path: Path) -> np.ndarray:
+    """Load an image as uint8 Straight-Alpha RGBA numpy array (H, W, 4) with Unicode path safety."""
+    with Image.open(path) as img:
+        img.load()
+        rgba = img.convert("RGBA")
+        return np.asarray(rgba, dtype=np.uint8)
+
+
 def write_image_rgb(path: Path, rgb: np.ndarray, quality: int = 95) -> Path:
     """Write a uint8 RGB numpy array to disk safely on Unicode paths."""
     path.parent.mkdir(parents=True, exist_ok=True)

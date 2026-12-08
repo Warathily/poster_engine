@@ -12,7 +12,14 @@
 python scripts/run_title_single.py --input "海报文件的实际路径"
 ```
 
-实验室第 5 页签提供自动主副标题提取与 ZIP 下载；旧版全部文字功能移至第 6 页签。安装资源、固定配置、失败边界和验证方式见 [主副标题提取说明](docs/TITLE_EXTRACTION.md)。
+实验室第 5 页签提供自动主副标题提取与 ZIP 下载；**第 5.5 页签提供独立去标题/无字底图高质量修复**（支持 `title_only` / `all_text` / `non_title_only`）；旧版全部文字功能移至第 6 页签。安装资源、固定配置、失败边界和验证方式见 [主副标题提取说明](docs/TITLE_EXTRACTION.md) 与 [无字底图修复说明](docs/CLEAN_SCENE_INPAINTING.md)。
+
+**独立去标题 / 无字底图修复 CLI**（自动按 SHA-256 复用已有主副标题层）：
+
+```powershell
+python scripts/run_clean_scene.py --input "海报文件的实际路径" --scope title_only
+python scripts/run_clean_scene.py --input "海报文件的实际路径" --scope all_text
+```
 
 在已准备好依赖和权重的项目环境中，从仓库根目录执行：
 

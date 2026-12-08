@@ -38,17 +38,20 @@ from poster_engine.dataset import PosterDataset, PosterRecord
 from poster_engine.lab.multilayer_webgl import build_multilayer_webgl_html
 from poster_engine.lab.webgl_viewer import build_webgl_parallax_html
 from poster_engine.layers import (
+    CleanSceneConfig,
     DEFAULT_SEETHROUGH_ROOT,
     LDIDepthLayeredReconstructor,
     ModeDecision,
     MultiLayerStack,
     PosterBackgroundInpainter,
+    PosterCleanSceneEngine,
     PosterMultiLayerReconstructor,
     QwenImageLayeredAdapter,
     RecompositionDiagnostics,
     TextSeparationResult,
     discover_local_seethrough_psds,
     evaluate_zero_parallax_recomposition,
+    find_existing_title_dir,
     load_seethrough_psd,
     run_seethrough_subprocess,
     select_render_mode,
@@ -89,6 +92,7 @@ class PosterLabController:
         self.reconstructor = PosterMultiLayerReconstructor()
         self.ldi_reconstructor = LDIDepthLayeredReconstructor()
         self.typography_engine = PosterTypographyEngine(device="auto", keep_models_loaded=False)
+        self.clean_scene_engine = PosterCleanSceneEngine(device="auto")
         self.qwen_report = QwenImageLayeredAdapter().check_hardware_support()
 
         self._text_sep_cache: dict[tuple, TextSeparationResult] = {}
@@ -106,6 +110,11 @@ class PosterLabController:
         self._last_typo_result: Optional[TypographyExtractionResult] = None
         self._last_typo_poster: Optional[PosterRecord] = None
         self._last_typo_rgb: Optional[np.ndarray] = None
+        self._last_title_sha: Optional[str] = None
+        self._last_title_rgba: Optional[np.ndarray] = None
+        self._last_title_boxes: Optional[list[tuple[int, int, int, int]]] = None
+        self._last_title_excluded_boxes: Optional[list[tuple[int, int, int, int]]] = None
+        self._last_title_dir: Optional[Path] = None
 
     def dataset_choices(self, category: str = "ALL") -> list[tuple[str, str]]:
         recs = self.dataset.valid_records
@@ -910,6 +919,16 @@ class PosterLabController:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         out_dir = default_outputs_root() / "lab_exports" / f"movie_titles_{poster.asset_id}_{stamp}"
         engine.export(out_dir, poster.path, result)
+        self._last_title_sha = poster.sha256
+        self._last_title_rgba = result.layers["combined"].copy()
+        self._last_title_boxes = [tuple(int(v) for v in r.bbox_xyxy) for r in result.regions]
+        self._last_title_excluded_boxes = [
+            tuple(int(v) for v in row["bbox_xyxy"])
+            for entry in result.report.get("alignment", [])
+            for row in entry.get("local_ocr", [])
+            if row.get("excluded") and row.get("bbox_xyxy") and len(row["bbox_xyxy"]) == 4
+        ] or None
+        self._last_title_dir = out_dir
         zip_path = out_dir.with_suffix(".zip")
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             for path in out_dir.iterdir():
@@ -925,6 +944,108 @@ class PosterLabController:
              for role, label in (("title", "电影主标题"), ("subtitle", "电影副标题"))],
             rows, str(zip_path),
             f"提取完成，用时 {result.report['total_time_ms']/1000:.1f} 秒。请检查标题完整性和边缘；识别结果为模型判断。",
+        )
+
+    def run_clean_scene(
+        self,
+        uploaded_path: Optional[str],
+        selected_asset_id: Optional[str],
+        removal_scope: str,
+        inpaint_backend: str,
+        reuse_title_cache: bool,
+        enable_halo: bool,
+        halo_sensitivity: float,
+        dilation_scale: float,
+        enable_grain: bool,
+        enable_billing_bridge: bool,
+        use_hisam_nontitle: bool,
+    ):
+        poster = self._resolve_poster(uploaded_path, selected_asset_id)
+        self.pipeline.unload_models()
+        self.typography_engine.unload_gpu_models()
+        rgb = read_image_rgb(poster.path)
+
+        cfg = CleanSceneConfig(
+            removal_scope=removal_scope,  # type: ignore[arg-type]
+            inpaint_backend=inpaint_backend,  # type: ignore[arg-type]
+            device="auto",
+            native_crop_inpaint=True,
+            enable_shadow_halo_detection=bool(enable_halo),
+            halo_sensitivity=float(halo_sensitivity),
+            stroke_dilation_scale=float(dilation_scale),
+            enable_grain_matching=bool(enable_grain),
+            enable_billing_bridge=bool(enable_billing_bridge),
+            use_hisam_for_large_nontitle=bool(use_hisam_nontitle),
+            auto_unload=True,
+        )
+
+        title_source_desc = ""
+        used_title_dir: Optional[Path] = None
+        try:
+            if reuse_title_cache and self._last_title_sha == poster.sha256 and self._last_title_rgba is not None:
+                result = self.clean_scene_engine.clean_from_title_layer(
+                    rgb,
+                    self._last_title_rgba,
+                    title_region_boxes=self._last_title_boxes,
+                    excluded_neighbor_boxes=self._last_title_excluded_boxes,
+                    cfg=cfg,
+                )
+                used_title_dir = self._last_title_dir
+                title_source_desc = "复用第 5 页签刚提取的主副标题层"
+            else:
+                cached_dir = (
+                    find_existing_title_dir(poster.path, asset_id=poster.asset_id)
+                    if reuse_title_cache
+                    else None
+                )
+                if cached_dir is not None:
+                    result = self.clean_scene_engine.clean_from_title_dir(poster.path, cached_dir, cfg=cfg)
+                    used_title_dir = cached_dir
+                    title_source_desc = f"复用同哈希标题缓存 (`{cached_dir.name}`)"
+                else:
+                    result, title_res = self.clean_scene_engine.clean_poster_end_to_end(rgb, cfg=cfg)
+                    self._last_title_sha = poster.sha256
+                    self._last_title_rgba = title_res.layers["combined"].copy()
+                    self._last_title_boxes = [tuple(int(v) for v in r.bbox_xyxy) for r in title_res.regions]
+                    title_source_desc = "现场运行 MovieTitleEngine 提取主副标题后执行去字修复"
+        except Exception as exc:
+            raise gr.Error(f"无字底图修复失败：{exc}") from exc
+
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        out_dir = default_outputs_root() / "lab_exports" / f"clean_scene_{poster.asset_id}_{removal_scope}_{stamp}"
+        self.clean_scene_engine.export(out_dir, poster.path, result, title_dir=used_title_dir)
+        zip_path = out_dir.with_suffix(".zip")
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for path in out_dir.iterdir():
+                if path.is_file():
+                    zf.write(path, arcname=path.name)
+
+        m = result.metrics
+        inp = result.report.get("inpaint_meta", {})
+        grain_info = inp.get("grain_matching", {})
+        summary_md = (
+            f"### 无字底图修复完成 — `{poster.asset_id}` ({m['width']}×{m['height']})\n"
+            f"- **去字范围**：`{m['removal_scope']}` | **标题来源**：{title_source_desc}\n"
+            f"- **补全后端**：`{inp.get('backend', 'lama')}` | **原生裁剪块数**：`{inp.get('crops_processed', 0)}` "
+            f"（共 `{inp.get('tiles_evaluated', 0)}` 次推理）| **耗时**：`{m['total_time_ms']/1000:.2f} s` | "
+            f"**峰值显存**：`{m['peak_vram_mb']:.1f} MiB`\n"
+            f"- **掩码诊断**：总擦除面积 `{m['hole_ratio_pct']:.2f}%`（标题区 `{m['title_mask_pixels']:,} px`，"
+            f"其中自动捕获阴影/发光光晕 `+{m['halo_added_pixels']:,} px`；非标题杂字 `{m['extra_text_pixels']:,} px`）\n"
+            f"- **保真与接缝审计**：非遮罩像素最大偏差 **`{m['non_mask_max_diff']}`** "
+            f"(`{'严格零篡改' if m['non_mask_immutable'] else '异常'}`) | "
+            f"边界梯度连续比 `{m['seam_gradient_ratio']:.3f}` | "
+            f"局部颗粒匹配 `{'已启用' if grain_info.get('applied') else '无需补噪'}`\n"
+            f"- **标题重合成一致性（Clean + Title vs Original）**：PSNR `{m['recomp_psnr_db']:.2f} dB` | "
+            f"SSIM `{m['recomp_ssim']:.4f}` | 标题框 MAE `{m['recomp_title_bbox_mae']:.3f}`"
+        )
+        return (
+            result.clean_scene_rgb,
+            result.comparison_panel_rgb,
+            result.closeup_panel_rgb,
+            result.mask_overlay_rgb,
+            result.recomposited_rgb,
+            str(zip_path),
+            summary_md,
         )
 
     # -------------------- Legacy full-typography comparison --------------------
@@ -1109,6 +1230,104 @@ def create_poster_lab_app(dataset_dir: Optional[Path] = None) -> gr.Blocks:
                     outputs=[title_overlay, title_combined, title_white, title_black,
                              title_layers, title_rows, title_download, title_status],
                     concurrency_limit=1, concurrency_id="poster_gpu",
+                )
+
+            with gr.Tab("5.5 无字底图修复（去标题/全去字）"):
+                gr.Markdown(
+                    "### 独立去标题 / 无字场景高质量修复模块 (`PosterCleanSceneEngine`)\n"
+                    "- 自动衔接 `MovieTitleEngine` 标题透明层，支持 **仅去主副标题 (`title_only`)**、"
+                    "**全去字 (`all_text`：主副标题 + 演员/宣传语/底部演职员表)** 与 **仅去非标题杂字 (`non_title_only`)**；\n"
+                    "- 内置 **阴影/外发光光晕自动检测**、**原生 1:1 局部上下文 Big-LaMa 补全**（无全图缩放模糊、修正 mod-8 偏移）、"
+                    "**局部胶片颗粒匹配** 与 **非遮罩区域严格零篡改保证 (`non_mask_max_diff == 0`)**。"
+                )
+                with gr.Row():
+                    with gr.Column(scale=1, min_width=340):
+                        cs_poster = gr.Dropdown(label="测试集海报", choices=all_choices, value=default_aid)
+                        cs_upload = gr.Image(label="或上传电影海报", type="filepath", height=180)
+                        cs_scope = gr.Radio(
+                            label="去字范围",
+                            choices=[
+                                ("仅去主副标题（保留其余海报文字）", "title_only"),
+                                ("全去字（主副标题 + 演员/宣传语/底部演职员表）", "all_text"),
+                                ("仅去非标题杂字（保护主副标题不动）", "non_title_only"),
+                            ],
+                            value="title_only",
+                        )
+                        cs_backend = gr.Radio(
+                            label="背景补全引擎",
+                            choices=[
+                                ("Big-LaMa 原生分辨率局部裁剪（推荐）", "lama"),
+                                ("OpenCV Telea 快速预览（CPU）", "opencv_fast"),
+                            ],
+                            value="lama",
+                        )
+                        cs_reuse_cb = gr.Checkbox(
+                            label="自动复用同哈希主副标题缓存（秒级修复，免重复提取）",
+                            value=True,
+                        )
+                        with gr.Accordion("高级阴影光晕与质感精修参数", open=False):
+                            cs_halo_cb = gr.Checkbox(label="启用阴影/外发光光晕自动检测（清除立体字残影）", value=True)
+                            cs_halo_sl = gr.Slider(label="光晕检测灵敏度", minimum=0.4, maximum=1.8, step=0.05, value=1.0)
+                            cs_dil_sl = gr.Slider(label="笔画自适应外扩倍率", minimum=0.5, maximum=1.6, step=0.05, value=1.0)
+                            cs_grain_cb = gr.Checkbox(label="启用局部胶片颗粒匹配（消除补全平滑块）", value=True)
+                            cs_bridge_cb = gr.Checkbox(label="演职员表同行水平桥接（清除漏检极窄小字）", value=True)
+                            cs_hisam_cb = gr.Checkbox(label="大号非标题字使用 Hi-SAM 笔画级掩码", value=True)
+
+                        cs_run_btn = gr.Button("执行无字底图修复", variant="primary")
+                        cs_download = gr.File(label="下载无字底图与完整诊断包 (.zip)")
+                        cs_status = gr.Markdown("选择海报与去字范围后开始修复。")
+
+                    with gr.Column(scale=2):
+                        cs_summary_md = gr.Markdown("")
+                        with gr.Tabs():
+                            with gr.Tab("干净无字底图 & 左右对比"):
+                                with gr.Row():
+                                    cs_clean_out = gr.Image(label="最终干净无字底图 (clean_scene.png)", type="numpy")
+                                    cs_cmp_out = gr.Image(label="原图 vs 无字底图 并排对比", type="numpy")
+                            with gr.Tab("标题区域高清局部放大核查"):
+                                cs_closeup_out = gr.Image(
+                                    label="四联局部核查（原图 / 掩码与光晕 / 无字补全 / 重合成回检）",
+                                    type="numpy",
+                                )
+                            with gr.Tab("色彩编码掩码与重合成回检"):
+                                with gr.Row():
+                                    cs_mask_out = gr.Image(
+                                        label="去字掩码叠加（红=标题 / 橙=阴影光晕 / 青=非标题杂字）",
+                                        type="numpy",
+                                    )
+                                    cs_recomp_out = gr.Image(
+                                        label="标题重合成回检（Clean Scene + Title RGBA）",
+                                        type="numpy",
+                                    )
+
+                cs_run_btn.click(
+                    lambda: (None, None, None, None, None, None, "正在构建阴影光晕掩码并执行原生分辨率背景补全，请稍候…"),
+                    inputs=[],
+                    outputs=[cs_clean_out, cs_cmp_out, cs_closeup_out, cs_mask_out, cs_recomp_out, cs_download, cs_status],
+                    queue=False,
+                ).then(
+                    ctrl.run_clean_scene,
+                    inputs=[
+                        cs_upload,
+                        cs_poster,
+                        cs_scope,
+                        cs_backend,
+                        cs_reuse_cb,
+                        cs_halo_cb,
+                        cs_halo_sl,
+                        cs_dil_sl,
+                        cs_grain_cb,
+                        cs_bridge_cb,
+                        cs_hisam_cb,
+                    ],
+                    outputs=[cs_clean_out, cs_cmp_out, cs_closeup_out, cs_mask_out, cs_recomp_out, cs_download, cs_summary_md],
+                    concurrency_limit=1,
+                    concurrency_id="poster_gpu",
+                ).then(
+                    lambda: "无字底图修复已完成，可查看高清局部放大核查或下载 ZIP。",
+                    inputs=[],
+                    outputs=[cs_status],
+                    queue=False,
                 )
 
             # ==================== TAB 1: V2 Multi-Mode Poster Lab ====================

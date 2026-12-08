@@ -28,6 +28,13 @@ from poster_engine.layers.diagnostics import (
     compute_ssim_rgb,
     evaluate_zero_parallax_recomposition,
 )
+from poster_engine.layers.graphic_flat_depth import (
+    GraphicFlatConfig,
+    GraphicFlatDepthEngine,
+    GraphicFlatResult,
+    analyze_graphic_backdrop,
+    validate_graphic_emblem_mask,
+)
 from poster_engine.layers.inpainting import InpaintBackend, PosterBackgroundInpainter
 from poster_engine.layers.ldi_reconstructor import LDIDepthLayeredReconstructor
 from poster_engine.layers.live_action_depth import (
@@ -87,6 +94,16 @@ from poster_engine.layers.text_first import (
 )
 from poster_engine.layers.text_matting import LocalContrastTextAlphaMatter
 from poster_engine.layers.text_stroke_net import DEFAULT_TEXT_STROKE_WEIGHTS, NeuralTextStrokeMatter, TextStrokeNet
+from poster_engine.layers.track_router import (
+    RequestedTrack,
+    ResolvedTrack,
+    RouterBackend,
+    TrackRouteDecision,
+    classify_poster_track_heuristic,
+    extract_poster_style_signals,
+    parse_track_route_json,
+    resolve_poster_track,
+)
 
 __all__ = [
     "AnimeBackdropStyle",
@@ -102,6 +119,9 @@ __all__ = [
     "DeepSeekVisionSubjectAuditor",
     "DeepSeekVisionTitleAuditor",
     "DepthModelChoice",
+    "GraphicFlatConfig",
+    "GraphicFlatDepthEngine",
+    "GraphicFlatResult",
     "InpaintBackend",
     "LDIDepthLayeredReconstructor",
     "LiveActionDepthConfig",
@@ -122,15 +142,20 @@ __all__ = [
     "RecompositionDiagnostics",
     "RemovalScope",
     "RenderMode",
+    "RequestedTrack",
     "ResolvedRenderMode",
+    "ResolvedTrack",
+    "RouterBackend",
     "SceneMode",
     "TextSeparationResult",
     "TextStrokeNet",
     "TitleAuditDecision",
+    "TrackRouteDecision",
     "VisionAssistBudget",
     "VisionAssistConfig",
     "VisionAssistMode",
     "VisionAuditDecision",
+    "analyze_graphic_backdrop",
     "bridge_billing_block_boxes",
     "build_anime_multiplane_strata",
     "build_floating_title_shadow_rgba",
@@ -139,6 +164,7 @@ __all__ = [
     "build_tight_text_removal_mask",
     "build_title_removal_mask",
     "classify_anime_backdrop",
+    "classify_poster_track_heuristic",
     "cluster_mask_regions",
     "colorize_depth_closeness",
     "complete_subject_alpha_with_persons",
@@ -147,6 +173,7 @@ __all__ = [
     "discover_local_seethrough_psds",
     "estimate_auto_focus_depth",
     "evaluate_zero_parallax_recomposition",
+    "extract_poster_style_signals",
     "find_existing_clean_scene_dir",
     "find_existing_title_dir",
     "fuse_depth_with_subject",
@@ -155,11 +182,14 @@ __all__ = [
     "match_local_film_grain",
     "merge_title_extraction_with_rescue",
     "normalize_raw_depth",
+    "parse_track_route_json",
     "refine_anime_cel_alpha",
     "render_layered_cinema_bokeh",
+    "resolve_poster_track",
     "run_seethrough_subprocess",
     "segment_missed_subject_regions",
     "select_render_mode",
     "separate_text_first",
     "should_reuse_clean_scene_cache",
+    "validate_graphic_emblem_mask",
 ]

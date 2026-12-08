@@ -41,6 +41,14 @@ def write_image_rgb(path: Path, rgb: np.ndarray, quality: int = 95) -> Path:
     return path
 
 
+def write_image_rgba(path: Path, rgba: np.ndarray) -> Path:
+    """Write a uint8 Straight-Alpha RGBA numpy array (H, W, 4) as PNG safely on Unicode paths."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    arr = np.clip(rgba, 0, 255).astype(np.uint8)
+    Image.fromarray(arr, mode="RGBA").save(path, format="PNG")
+    return path
+
+
 def write_mask_uint8(path: Path, mask: np.ndarray) -> Path:
     """Write a single-channel uint8 grayscale mask [0, 255] as PNG."""
     path.parent.mkdir(parents=True, exist_ok=True)

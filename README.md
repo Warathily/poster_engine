@@ -1,5 +1,22 @@
 # Poster Intelligence Engine V2 — 海报自动解析引擎
 
+> **开发状态（2026-12-08）**：本仓库保存 V2.0.0 历史基线及其后的文字专精提取源码。当前重点是将海报标题、演员姓名、宣传语和演职员文字提取为独立透明图层；文字漏提取、背景误提取和边缘色污染仍需优化，尚未达到稳定生产验收。完整状态、硬件、外部模型准备和优化计划见 [当前项目状态](docs/PROJECT_STATUS.md)。本次上传不代表新版本质量验收通过。
+
+仓库地址：https://github.com/Warathily/poster_engine
+
+## 当前文字提取入口
+
+在已准备好依赖和权重的项目环境中，从仓库根目录执行：
+
+```powershell
+python scripts/run_typography_single.py --input "海报文件的实际路径" --quality ultra --device cuda
+python scripts/launch_lab.py --host 127.0.0.1 --port 7860
+```
+
+单张结果默认位于 `outputs/typography_single/<asset_id>/`，实验室的第 5 个页签提供文字提取与导出。现有导出包含全部文字 RGBA、按角色分类的 RGBA、Alpha、背景修复图和描述文件；逐个文字对象导出属于待实施改造。
+
+**克隆仓库不包含完整运行资源**：Hi-SAM 大权重、第三方源码、海报原图、生成结果与归档包未上传。`requirements.txt` 使用版本下限，并非精确依赖锁文件；历史环境记录不等于在全新环境中重新验证。
+
 面向数字收藏卡系统的影视海报自动解析引擎，将普通 2D 影视海报自动解析为 **无字场景工作图、三类独立文字遮罩、LDI/SLIDE 深度感知可变多层 RGBA（含每层独立 16-bit 深度贴图）、去色溢刚性文字层、零视差误差诊断热力图，以及版本化资源描述包（Protocol v1.0.0 + V2 扩展）**。
 
 ## 目录结构

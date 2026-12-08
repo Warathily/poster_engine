@@ -54,8 +54,16 @@ from poster_engine.layers import (
     select_render_mode,
     separate_text_first,
 )
+from poster_engine.io_utils import read_image_rgb
 from poster_engine.pipeline import PipelineOutput, PosterIntelligencePipeline
 from poster_engine.postprocess import refine_poster_depth, render_parallax_view
+from poster_engine.typography import (
+    ROLE_LABELS_ZH,
+    PosterTypographyEngine,
+    TypographyConfig,
+    TypographyExtractionResult,
+    composite_rgba_on_backdrop,
+)
 
 
 def _rgba_on_checkerboard(rgba: np.ndarray, tile: int = 16) -> np.ndarray:
@@ -80,6 +88,7 @@ class PosterLabController:
         self.pipeline = PosterIntelligencePipeline()
         self.reconstructor = PosterMultiLayerReconstructor()
         self.ldi_reconstructor = LDIDepthLayeredReconstructor()
+        self.typography_engine = PosterTypographyEngine(device="auto", keep_models_loaded=False)
         self.qwen_report = QwenImageLayeredAdapter().check_hardware_support()
 
         self._text_sep_cache: dict[tuple, TextSeparationResult] = {}
@@ -94,6 +103,9 @@ class PosterLabController:
         self._last_mode_decision: Optional[ModeDecision] = None
         self._last_render_mode: str = "ldi_depth_layers"
         self._last_seethrough_stack: Optional[MultiLayerStack] = None
+        self._last_typo_result: Optional[TypographyExtractionResult] = None
+        self._last_typo_poster: Optional[PosterRecord] = None
+        self._last_typo_rgb: Optional[np.ndarray] = None
 
     def dataset_choices(self, category: str = "ALL") -> list[tuple[str, str]]:
         recs = self.dataset.valid_records
@@ -884,6 +896,136 @@ class PosterLabController:
         )
         return webgl_html, stack.composite_rgb(), stack.summary_rows(), status, gr.Dropdown(choices=self.seethrough_psd_choices(), value=str(psd_path))
 
+    # -------------------- Tab 5: Dedicated GPU Typography Matting Engine --------------------
+    def run_typography_extraction(
+        self,
+        uploaded_path: Optional[str],
+        selected_asset_id: Optional[str],
+        quality_mode: str,
+        device: str,
+        backdrop_mode: str,
+        enable_tiling: bool,
+        enable_bg_decontam: bool,
+        enable_ocr_discovery: bool,
+        guided_radius: int,
+        low_cut: float,
+        high_cut: float,
+    ):
+        poster = self._resolve_poster(uploaded_path, selected_asset_id)
+        # Ensure depth/BiRefNet models are unloaded so RTX 3060 6 GB has full headroom for Hi-SAM ViT-L
+        self.pipeline.unload_models()
+        rgb = read_image_rgb(poster.path)
+
+        cfg = TypographyConfig(
+            quality_mode=quality_mode,  # type: ignore[arg-type]
+            device=device,
+            enable_ocr=True,
+            enable_ocr_discovery=bool(enable_ocr_discovery),
+            enable_tiling=bool(enable_tiling),
+            max_tiles=10 if quality_mode == "ultra" else 6,
+            enable_bg_decontamination=bool(enable_bg_decontam),
+            inpaint_backend="lama",
+            guided_radius=int(guided_radius),
+            low_cut=float(low_cut),
+            high_cut=float(high_cut),
+        )
+        res = self.typography_engine.extract(rgb, cfg)
+        self._last_typo_result = res
+        self._last_typo_poster = poster
+        self._last_typo_rgb = rgb
+
+        bd_map = {
+            "深色透明棋盘格": "checker_dark",
+            "纯白底衬（检查黑边/残影）": "white",
+            "纯黑底衬（检查白边/漏色）": "black",
+            "浅色透明棋盘格": "checker_light",
+        }
+        bd_key = bd_map.get(backdrop_mode, "checker_dark")
+        main_preview = composite_rgba_on_backdrop(res.all_text_rgba, bd_key)
+        white_preview = composite_rgba_on_backdrop(res.all_text_rgba, "white")
+        dark_preview = composite_rgba_on_backdrop(res.all_text_rgba, "black")
+
+        role_gallery = []
+        for role_key in ("title", "cast_actors", "credits_billing", "tagline_other"):
+            rgba = res.role_rgba[role_key]  # type: ignore[index]
+            active_px = int(np.sum(rgba[:, :, 3] > 24))
+            lbl = f"{ROLE_LABELS_ZH[role_key]} ({active_px:,} px)"  # type: ignore[index]
+            role_gallery.append((composite_rgba_on_backdrop(rgba, bd_key), lbl))
+
+        region_rows = [
+            [
+                r.region_id,
+                ROLE_LABELS_ZH[r.role],
+                r.text or "(艺术/图形标题，未转录)",
+                f"{r.ocr_score:.2f}" if r.ocr_score > 0 else "—",
+                f"{r.stroke_area_px:,}",
+                r.source,
+                str(r.bbox_xyxy),
+            ]
+            for r in res.regions
+        ]
+
+        m = res.metrics
+        hm = m.get("hisam_meta", {})
+        summary_md = (
+            f"### 文字专精抠图实测结果 — `{poster.asset_id}` ({m['image_width']}×{m['image_height']})\n"
+            f"- **后端模式**：`{quality_mode}` (`{hm.get('backend', 'hisam')}`) | **总耗时**：`{m['total_time_ms']:.0f} ms` | "
+            f"**峰值显存**：`{m['peak_vram_mb']:.1f} MiB` | **高清分块数**：`{hm.get('tiles_evaluated', 0)}`\n"
+            f"- **笔画完整度与清晰度**：覆盖率 `{m['stroke_coverage_pct']:.2f}%` | 边缘锐利度 (α>0.85) `{m['crisp_stroke_ratio']*100:.1f}%` | "
+            f"OCR 框召回 `{m['ocr_box_recall']*100:.1f}%` | **Hi-SAM 新增发现占比 `+{m['hisam_discovery_gain_pct']:.1f}%`** | "
+            f"CJK 兜底框 `{hm.get('cjk_ocr_rescued_boxes', 0)}`\n"
+            f"- **去色溢与无损重建审计**：PSNR `{m['recomp_psnr_db']:.2f} dB` | SSIM `{m['recomp_ssim']:.4f}` | "
+            f"文字笔画 MAE `{m['text_stroke_mae']:.3f}` | 非遮罩像素篡改 `{m['non_mask_max_diff']}` (`{'零篡改' if m['non_mask_immutable'] else '有偏差'}`)\n"
+            f"- **语义分层统计**：共 `{len(res.regions)}` 个区域（主标题 `{m['title_region_count']}` / 演员主创 `{m['cast_region_count']}` / "
+            f"演职员表 `{m['billing_region_count']}`）"
+        )
+        return (
+            main_preview,
+            res.role_visualization,
+            role_gallery,
+            rgb,
+            white_preview,
+            dark_preview,
+            res.clean_bg_rgb,
+            region_rows,
+            summary_md,
+        )
+
+    def switch_typography_backdrop(self, backdrop_mode: str):
+        if self._last_typo_result is None:
+            return None, []
+        res = self._last_typo_result
+        bd_map = {
+            "深色透明棋盘格": "checker_dark",
+            "纯白底衬（检查黑边/残影）": "white",
+            "纯黑底衬（检查白边/漏色）": "black",
+            "浅色透明棋盘格": "checker_light",
+        }
+        bd_key = bd_map.get(backdrop_mode, "checker_dark")
+        main_preview = composite_rgba_on_backdrop(res.all_text_rgba, bd_key)
+        role_gallery = []
+        for role_key in ("title", "cast_actors", "credits_billing", "tagline_other"):
+            rgba = res.role_rgba[role_key]  # type: ignore[index]
+            active_px = int(np.sum(rgba[:, :, 3] > 24))
+            lbl = f"{ROLE_LABELS_ZH[role_key]} ({active_px:,} px)"  # type: ignore[index]
+            role_gallery.append((composite_rgba_on_backdrop(rgba, bd_key), lbl))
+        return main_preview, role_gallery
+
+    def export_typography_zip(self):
+        if self._last_typo_result is None or self._last_typo_poster is None or self._last_typo_rgb is None:
+            raise gr.Error("请先运行一次文字专精抠图，再导出透明 PNG 资源包。")
+        aid = self._last_typo_poster.asset_id
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_dir = default_outputs_root() / "lab_exports" / f"typography_{aid}_{ts}"
+        files = self.typography_engine.export_bundle(out_dir, aid, self._last_typo_rgb, self._last_typo_result)
+        zip_path = out_dir.with_suffix(".zip")
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for p_str in files.values():
+                p = Path(p_str)
+                if p.is_file():
+                    zf.write(p, arcname=p.name)
+        return f"已导出完整文字透明 PNG 资源包（共 {len(files)} 个文件）：`{zip_path}`", str(zip_path)
+
 
 def create_poster_lab_app(dataset_dir: Optional[Path] = None) -> gr.Blocks:
     ctrl = PosterLabController(dataset_dir=dataset_dir)
@@ -1255,6 +1397,128 @@ def create_poster_lab_app(dataset_dir: Optional[Path] = None) -> gr.Blocks:
                     headers=["asset_id", "分类", "片名", "分辨率", "格式", "SHA-256 (前12位)", "测试重点"],
                     value=ds_rows,
                     interactive=False,
+                )
+
+            # ==================== TAB 5: Dedicated GPU Typography Matting Engine ====================
+            with gr.Tab("5. 文字专精抠图引擎（GPU Typography Studio）"):
+                gr.Markdown(
+                    "### 海报文字专精抠图引擎（Hi-SAM ViT-L 双专家 GPU 推理 + 自适应高清分块 + CJK 兜底 + Big-LaMa 去色溢）\n"
+                    "- 专门针对电影**艺术主标题、演员/主创名单、底部高密度演职员表、宣传语与竖排书法**进行像素级 Straight-Alpha 抠图；\n"
+                    "- 支持按语义角色分别导出独立透明 PNG（`主标题` / `演员主创` / `演职员表` / `宣传语及其他`）与无损去字底图。"
+                )
+                with gr.Row():
+                    with gr.Column(scale=1, min_width=340):
+                        typo_poster_dd = gr.Dropdown(
+                            label="选择测试集海报（30 张）",
+                            choices=all_choices,
+                            value=default_aid,
+                        )
+                        typo_upload = gr.Image(label="或上传任意电影海报", type="filepath", height=160)
+                        typo_quality = gr.Radio(
+                            label="抠图引擎模式",
+                            choices=[
+                                ("GPU 旗舰模式 Ultra（Hi-SAM 双专家 + 高清分块 + LaMa 去色溢）", "ultra"),
+                                ("GPU 均衡模式 Balanced（最多 6 分块）", "balanced"),
+                                ("GPU 极速预览 Fast（全局双专家 ~1.2s）", "fast"),
+                                ("V2 基线对照（PaddleOCR + TextStrokeNet）", "legacy_ocr_net"),
+                            ],
+                            value="ultra",
+                        )
+                        typo_device = gr.Radio(label="计算设备", choices=["cuda", "auto", "cpu"], value="cuda")
+                        typo_backdrop = gr.Radio(
+                            label="透明图检查底衬（实时切换）",
+                            choices=[
+                                "深色透明棋盘格",
+                                "纯白底衬（检查黑边/残影）",
+                                "纯黑底衬（检查白边/漏色）",
+                                "浅色透明棋盘格",
+                            ],
+                            value="深色透明棋盘格",
+                        )
+                        with gr.Accordion("高级抠图精修参数", open=False):
+                            typo_tile_cb = gr.Checkbox(label="启用自适应高清分块（小字演职员表清晰度倍增）", value=True)
+                            typo_decontam_cb = gr.Checkbox(label="启用 Big-LaMa GPU 去色溢 + Voronoi 边缘扩色", value=True)
+                            typo_disc_cb = gr.Checkbox(label="启用缺失艺术标题 OCR 二次补识", value=True)
+                            typo_grad_sl = gr.Slider(label="RGB Guided 边缘贴合半径", minimum=1, maximum=4, step=1, value=2)
+                            typo_lo_sl = gr.Slider(label="去噪截断下限 (low_cut)", minimum=0.08, maximum=0.30, step=0.01, value=0.16)
+                            typo_hi_sl = gr.Slider(label="实心饱和上限 (high_cut)", minimum=0.65, maximum=0.92, step=0.01, value=0.80)
+
+                        typo_run_btn = gr.Button("执行 GPU 文字专精抠图", variant="primary")
+                        with gr.Row():
+                            typo_export_btn = gr.Button("导出全部透明 PNG 分层包 (.zip)")
+                            typo_unload_btn = gr.Button("释放 GPU 显存")
+                        typo_export_status = gr.Markdown("")
+                        typo_export_file = gr.File(label="下载文字透明资源包 (.zip)")
+
+                    with gr.Column(scale=2):
+                        typo_summary_md = gr.Markdown("点击左侧 **执行 GPU 文字专精抠图** 查看完整透明文字层与语义角色拆分。")
+                        with gr.Row():
+                            typo_main_out = gr.Image(label="全部文字抠图（Straight-Alpha 预览）", type="numpy")
+                            typo_role_vis_out = gr.Image(label="语义角色识别叠加（红=标题 / 蓝=演员 / 黄=演职员表 / 绿=宣传语）", type="numpy")
+
+                        with gr.Tabs():
+                            with gr.Tab("按语义角色分离的透明 PNG 图层"):
+                                typo_role_gallery = gr.Gallery(
+                                    label="独立语义文字透明层（主标题 / 演员主创 / 演职员表 / 宣传语）",
+                                    columns=4,
+                                    height=360,
+                                    object_fit="contain",
+                                )
+                            with gr.Tab("四视图完整度与无黑边核查"):
+                                with gr.Row():
+                                    typo_orig_out = gr.Image(label="原始海报", type="numpy")
+                                    typo_white_out = gr.Image(label="纯白底衬（核查黑边/背景残留）", type="numpy")
+                                with gr.Row():
+                                    typo_black_out = gr.Image(label="纯黑底衬（核查浅色字/白边）", type="numpy")
+                                    typo_cleanbg_out = gr.Image(label="去字干净背景（核查是否漏字）", type="numpy")
+                            with gr.Tab("结构化文字区域与角色明细"):
+                                typo_regions_df = gr.Dataframe(
+                                    headers=["ID", "语义角色", "识别文本", "OCR 置信度", "笔画像素", "来源", "坐标 [x0,y0,x1,y1]"],
+                                    label="提取文字区域清单",
+                                    interactive=False,
+                                )
+
+                typo_run_btn.click(
+                    ctrl.run_typography_extraction,
+                    inputs=[
+                        typo_upload,
+                        typo_poster_dd,
+                        typo_quality,
+                        typo_device,
+                        typo_backdrop,
+                        typo_tile_cb,
+                        typo_decontam_cb,
+                        typo_disc_cb,
+                        typo_grad_sl,
+                        typo_lo_sl,
+                        typo_hi_sl,
+                    ],
+                    outputs=[
+                        typo_main_out,
+                        typo_role_vis_out,
+                        typo_role_gallery,
+                        typo_orig_out,
+                        typo_white_out,
+                        typo_black_out,
+                        typo_cleanbg_out,
+                        typo_regions_df,
+                        typo_summary_md,
+                    ],
+                )
+                typo_backdrop.change(
+                    ctrl.switch_typography_backdrop,
+                    inputs=[typo_backdrop],
+                    outputs=[typo_main_out, typo_role_gallery],
+                )
+                typo_export_btn.click(
+                    ctrl.export_typography_zip,
+                    inputs=[],
+                    outputs=[typo_export_status, typo_export_file],
+                )
+                typo_unload_btn.click(
+                    lambda: (ctrl.typography_engine.unload_gpu_models(), "已卸载 Hi-SAM 与 LaMa 并释放 CUDA 显存。")[1],
+                    inputs=[],
+                    outputs=[typo_export_status],
                 )
 
     return demo

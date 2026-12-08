@@ -7,7 +7,7 @@ import time
 import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import cv2
 import numpy as np
@@ -446,6 +446,8 @@ def classify_title_ocr_exclusions(
     matches: list[tuple[int, int, int, int]] = []
     label_excluded_boxes: list[tuple[int, int, int, int]] = []
 
+    from difflib import SequenceMatcher
+
     for raw_text, box in ocr_items:
         text = normalize(raw_text)
         min_len = min(len(target), 4) if role == "subtitle" else 2
@@ -454,14 +456,36 @@ def classify_title_ocr_exclusions(
             or (len(text) >= min_len and text in target)
             or (role == "subtitle" and len(text) >= 2 and text in target_words)
         )
-        if belongs and text in target:
-            offset = target.index(text)
-            covered_text[offset : offset + len(text)] = True
+        matched_word_for_cov: Optional[str] = None
+        if not belongs and len(text) >= 4 and len(target) >= 4:
+            # Allow 1-char OCR misread on distressed/calligraphy fonts (e.g. "無限列車錫" vs "無限列車編", "attark" vs "attack")
+            if SequenceMatcher(None, text, target).ratio() >= 0.75:
+                belongs = True
+                matched_word_for_cov = target
+            else:
+                for tw in target_words:
+                    if len(tw) >= 4 and SequenceMatcher(None, text, tw).ratio() >= 0.78:
+                        belongs = True
+                        matched_word_for_cov = tw
+                        break
+        if belongs:
+            if text in target:
+                offset = target.index(text)
+                covered_text[offset : offset + len(text)] = True
+            elif matched_word_for_cov and matched_word_for_cov in target:
+                offset = target.index(matched_word_for_cov)
+                covered_text[offset : offset + len(matched_word_for_cov)] = True
         center_x, center_y = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
         inside_logo = x0 <= center_x < x1 and y0 <= center_y < y1
         non_title_label = any(
             pattern.search(raw_text)
-            for pattern in (_BILLING_KEYWORDS, _DIRECTOR_CAST_KEYWORDS, _PROMO_DATE_KEYWORDS, _STUDIO_BRAND_KEYWORDS)
+            for pattern in (
+                _BILLING_KEYWORDS,
+                _DIRECTOR_CAST_KEYWORDS,
+                _PROMO_DATE_KEYWORDS,
+                _STUDIO_BRAND_KEYWORDS,
+                _TAGLINE_SUBTITLE_KEYWORDS,
+            )
         )
         exclude = not belongs and (role == "subtitle" or not inside_logo or non_title_label)
         rows.append({
@@ -595,6 +619,85 @@ def classify_title_ocr_exclusions(
     return rows, matches, rejected, covered_text
 
 
+def detect_guided_box_nontitle_exclusions(
+    role: str,
+    region_box: tuple[int, int, int, int],
+    ocr_items: list[tuple[str, tuple[int, int, int, int]]],
+    image_shape: tuple[int, int],
+) -> tuple[list[dict[str, Any]], list[tuple[int, int, int, int]]]:
+    """Identify billing/credit/date/studio OCR boxes inside a cloud-guided title box.
+
+    Preserves the exact same "main title and visible subtitle only" boundary as
+    `classify_title_ocr_exclusions` without requiring a known ground-truth title string.
+    """
+    h, w = image_shape
+    x0, y0, x1, y1 = region_box
+    region_h = max(1, y1 - y0)
+    rows: list[dict[str, Any]] = []
+    label_excluded_boxes: list[tuple[int, int, int, int]] = []
+
+    for raw_text, box in ocr_items:
+        bx0, by0, bx1, by1 = box
+        bh = max(1, by1 - by0)
+        cx, cy = (bx0 + bx1) / 2.0, (by0 + by1) / 2.0
+        inside_box = x0 <= cx < x1 and y0 <= cy < y1
+        non_title_label = any(
+            pattern.search(raw_text)
+            for pattern in (
+                _BILLING_KEYWORDS,
+                _DIRECTOR_CAST_KEYWORDS,
+                _PROMO_DATE_KEYWORDS,
+                _STUDIO_BRAND_KEYWORDS,
+                _TAGLINE_SUBTITLE_KEYWORDS,
+            )
+        )
+        # Exclude explicit billing/cast/date/studio labels AND tiny text sitting outside the box core
+        is_tiny_outside = (not inside_box) and (bh <= region_h * 0.45)
+        exclude = bool(non_title_label or is_tiny_outside)
+        rows.append({
+            "text": raw_text,
+            "bbox_xyxy": box,
+            "non_title_label": non_title_label,
+            "excluded": exclude,
+        })
+        if non_title_label:
+            label_excluded_boxes.append(box)
+
+    # Propagate exclusion along the same horizontal small-text credit/studio line
+    if label_excluded_boxes:
+        for row in rows:
+            if row["excluded"]:
+                continue
+            bx0, by0, bx1, by1 = row["bbox_xyxy"]
+            bh = max(1, by1 - by0)
+            if bh > region_h * 0.40:
+                continue
+            bc_y = (by0 + by1) / 2.0
+            for ex0, ey0, ex1, ey1 in label_excluded_boxes:
+                eh = max(1, ey1 - ey0)
+                ec_y = (ey0 + ey1) / 2.0
+                h_gap = max(0, max(bx0 - ex1, ex0 - bx1))
+                if abs(bc_y - ec_y) <= eh * 0.45 and 0.5 <= bh / eh <= 1.8 and h_gap <= eh * 1.5:
+                    row["excluded"] = True
+                    row["excluded_by_label_line"] = True
+                    break
+
+    rejected: list[tuple[int, int, int, int]] = []
+    for row in rows:
+        if not row["excluded"]:
+            continue
+        bx0, by0, bx1, by1 = row["bbox_xyxy"]
+        if role == "title" and (row.get("non_title_label") or row.get("excluded_by_label_line")):
+            pad_ex = max(4, round((by1 - by0) * 0.14))
+            rejected.append((max(0, bx0 - pad_ex), max(0, by0 - pad_ex), min(w, bx1 + pad_ex), min(h, by1 + pad_ex)))
+        else:
+            rejected.append((bx0, by0, bx1, by1))
+        row.pop("non_title_label", None)
+    for row in rows:
+        row.pop("non_title_label", None)
+    return rows, rejected
+
+
 class MovieTitleEngine:
     def __init__(self) -> None:
         self.profile = TitleProfile()
@@ -664,8 +767,23 @@ class MovieTitleEngine:
                     elif row["excluded"]:
                         retained.append(b)
                 rejected = retained
-                box = (min(b[0] for b in matches), min(b[1] for b in matches),
-                       max(b[2] for b in matches), max(b[3] for b in matches))
+                ocr_x0 = min(b[0] for b in matches)
+                ocr_y0 = min(b[1] for b in matches)
+                ocr_x1 = max(b[2] for b in matches)
+                ocr_y1 = max(b[3] for b in matches)
+                # Preserve trailing stylized/calligraphy glyphs inside the semantic subtitle
+                # width (e.g. "無限列車編" where OCR box ended before "編") unless a rejected
+                # credit box sits on that side.
+                same_row_rej = [rb for rb in rejected if abs(((rb[1] + rb[3]) / 2) - anchor_y) <= anchor_h * 0.7]
+                has_left_rej = any(rb[2] <= ocr_x0 + 8 for rb in same_row_rej)
+                has_right_rej = any(rb[0] >= ocr_x1 - 8 for rb in same_row_rej)
+                pad_x = max(6, round(anchor_h * 0.14))
+                pad_y = max(3, round(anchor_h * 0.08))
+                sub_x0 = ocr_x0 if has_left_rej else max(0, min(ocr_x0, x0) - pad_x)
+                sub_x1 = ocr_x1 if has_right_rej else min(w, max(ocr_x1, x1) + pad_x)
+                sub_y0 = max(0, min(ocr_y0, y0) - pad_y)
+                sub_y1 = min(h, max(ocr_y1, y1) + pad_y)
+                box = (sub_x0, sub_y0, sub_x1, sub_y1)
             else:
                 # Keep logo flourishes beyond approximate semantic boundaries;
                 # wide flat titles need proportional horizontal breathing room.
@@ -692,13 +810,15 @@ class MovieTitleEngine:
         return aligned, exclusions, evidence
 
     def _local_probability(self, rgb: np.ndarray, role: str, budget: int) -> tuple[np.ndarray, int]:
-        specialist = "textseg" if role == "title" else "hiertext"
-        logits = self.segmenter._infer_single_crop_logits(rgb, specialist)
-        if role == "title":
-            # HierText can retain thin outlines omitted by the display-font
-            # specialist. Both see only the semantically located title crop.
-            logits = np.maximum(logits, self.segmenter._infer_single_crop_logits(rgb, "hiertext"))
         h, w = rgb.shape[:2]
+        # Large stylized/calligraphy subtitles (e.g. brush kanji) benefit from combining
+        # TextSeg + HierText just like main titles so thick brush strokes are never dropped.
+        dual_expert = role == "title" or h >= 56
+        specialist = "textseg" if role == "title" else "hiertext"
+        secondary = "hiertext" if role == "title" else "textseg"
+        logits = self.segmenter._infer_single_crop_logits(rgb, specialist)
+        if dual_expert:
+            logits = np.maximum(logits, self.segmenter._infer_single_crop_logits(rgb, secondary))
         # Local crops already replace whole-poster inference. Only oversized
         # crops need native-resolution sliding windows, always sequential.
         if max(h, w) <= self.profile.tile_size * 1.5:
@@ -720,9 +840,9 @@ class MovieTitleEngine:
         weight = np.zeros_like(acc)
         for x0, y0, x1, y1 in boxes:
             tile_logits = self.segmenter._infer_single_crop_logits(rgb[y0:y1, x0:x1], specialist)
-            if role == "title":
+            if dual_expert:
                 tile_logits = np.maximum(tile_logits, self.segmenter._infer_single_crop_logits(
-                    rgb[y0:y1, x0:x1], "hiertext"))
+                    rgb[y0:y1, x0:x1], secondary))
             window = _cosine_window_2d(y1 - y0, x1 - x0)
             acc[y0:y1, x0:x1] += tile_logits * window
             weight[y0:y1, x0:x1] += window
@@ -732,16 +852,17 @@ class MovieTitleEngine:
         logits = merge_tiled_logits(logits, tile_logits, weight)
         return self.segmenter._sigmoid_np(logits), len(boxes)
 
-    def extract(self, rgb: np.ndarray) -> TitleExtraction:
-        started = time.perf_counter()
-        if rgb.ndim != 3 or rgb.shape[2] != 3 or rgb.dtype != np.uint8:
-            raise ValueError("标题引擎要求 uint8 RGB 原图")
-        if not torch.cuda.is_available():
-            raise RuntimeError("固定配置要求 CUDA")
-        if not self.segmenter.has_specialist("textseg") or not self.segmenter.has_specialist("hiertext") or not self.segmenter.is_available():
-            raise FileNotFoundError("缺少 Hi-SAM 主干或 TextSeg/HierText 权重；不回退旧引擎")
-        regions, semantic = self.locator.locate(rgb)
-        regions, exclusions, alignment = self._align_regions(rgb, regions)
+    def _segment_and_matte_regions(
+        self,
+        rgb: np.ndarray,
+        regions: list[TitleRegion],
+        exclusions: list[list[tuple[int, int, int, int]]],
+        *,
+        semantic: dict,
+        alignment: list[dict],
+        started: float,
+        skip_empty_regions: bool = False,
+    ) -> TitleExtraction:
         h, w = rgb.shape[:2]
         patches = []
         used_tiles = 0
@@ -780,9 +901,13 @@ class MovieTitleEngine:
                 prob[excl_mask] = 0
                 edge_alpha = matter.predict(crop, prob, bbox_xyxy=(x0, y0, x1, y1), full_rgb=rgb)
                 edge_alpha[excl_mask] = 0
-                layers[region.role][y0:y1, x0:x1] = matte_title_crop(
-                    crop, prob, self.profile.boundary_radius, edge_alpha=edge_alpha,
-                )
+                try:
+                    layers[region.role][y0:y1, x0:x1] = matte_title_crop(
+                        crop, prob, self.profile.boundary_radius, edge_alpha=edge_alpha,
+                    )
+                except ValueError:
+                    if not skip_empty_regions:
+                        raise
             matte_peak = torch.cuda.max_memory_allocated()/2**20
         finally:
             matter.unload()
@@ -808,6 +933,122 @@ class MovieTitleEngine:
             "scope": "movie_title_and_visible_subtitle_only",
             "quality_status": "automatic_output_requires_visual_inspection",
         })
+
+    def extract(self, rgb: np.ndarray) -> TitleExtraction:
+        started = time.perf_counter()
+        if rgb.ndim != 3 or rgb.shape[2] != 3 or rgb.dtype != np.uint8:
+            raise ValueError("标题引擎要求 uint8 RGB 原图")
+        if not torch.cuda.is_available():
+            raise RuntimeError("固定配置要求 CUDA")
+        if not self.segmenter.has_specialist("textseg") or not self.segmenter.has_specialist("hiertext") or not self.segmenter.is_available():
+            raise FileNotFoundError("缺少 Hi-SAM 主干或 TextSeg/HierText 权重；不回退旧引擎")
+        regions, semantic = self.locator.locate(rgb)
+        regions, exclusions, alignment = self._align_regions(rgb, regions)
+        return self._segment_and_matte_regions(
+            rgb, regions, exclusions, semantic=semantic, alignment=alignment, started=started
+        )
+
+    def extract_from_guided_boxes(
+        self,
+        rgb: np.ndarray,
+        *,
+        title_boxes: list[tuple[int, int, int, int]],
+        subtitle_boxes: Optional[list[tuple[int, int, int, int]]] = None,
+        source_tag: str = "deepseek_vision_guided",
+    ) -> TitleExtraction:
+        """Run local Hi-SAM + alpha matting inside vision-audited guided boxes (never raw box masks)."""
+        started = time.perf_counter()
+        if rgb.ndim != 3 or rgb.shape[2] != 3 or rgb.dtype != np.uint8:
+            raise ValueError("标题引擎要求 uint8 RGB 原图")
+        if not torch.cuda.is_available():
+            raise RuntimeError("固定配置要求 CUDA")
+        if not self.segmenter.has_specialist("textseg") or not self.segmenter.has_specialist("hiertext") or not self.segmenter.is_available():
+            raise FileNotFoundError("缺少 Hi-SAM 主干或 TextSeg/HierText 权重；不回退旧引擎")
+
+        h, w = rgb.shape[:2]
+        regions: list[TitleRegion] = []
+
+        def _pad_box(box: tuple[int, int, int, int], role: str) -> tuple[int, int, int, int]:
+            x0, y0, x1, y1 = [int(v) for v in box]
+            bw, bh = max(1, x1 - x0), max(1, y1 - y0)
+            my = max(8, round(bh * (0.12 if role == "title" else 0.10)))
+            mx = max(8, round(bw * 0.04))
+            return (max(0, x0 - mx), max(0, y0 - my), min(w, x1 + mx), min(h, y1 + my))
+
+        for b in title_boxes:
+            pb = _pad_box(b, "title")
+            if pb[2] > pb[0] and pb[3] > pb[1]:
+                regions.append(TitleRegion("title", f"[{source_tag}:title]", pb))
+        for b in (subtitle_boxes or []):
+            pb = _pad_box(b, "subtitle")
+            if pb[2] > pb[0] and pb[3] > pb[1]:
+                regions.append(TitleRegion("subtitle", f"[{source_tag}:subtitle]", pb))
+        if not regions:
+            raise ValueError("视觉引导标题框为空，无法执行局部精抠")
+
+        exclusions: list[list[tuple[int, int, int, int]]] = []
+        alignment: list[dict[str, Any]] = []
+        for region in regions:
+            x0, y0, x1, y1 = region.bbox_xyxy
+            pad = max(16, round((y1 - y0) * 0.35))
+            cx0, cy0 = max(0, x0 - pad), max(0, y0 - pad)
+            cx1, cy1 = min(w, x1 + pad), min(h, y1 + pad)
+            crop = rgb[cy0:cy1, cx0:cx1]
+            ch, cw = crop.shape[:2]
+            rows: list[dict[str, Any]] = []
+            rejected: list[tuple[int, int, int, int]] = []
+            ocr_err: Optional[str] = None
+            try:
+                canvas = cv2.copyMakeBorder(
+                    crop, 0, max(0, cw // 3 - ch), 0, max(0, ch // 3 - cw), cv2.BORDER_REPLICATE
+                )
+                ocr = self.ocr.analyze(
+                    canvas,
+                    OCRConfig(max_input_side=960, det_limit_side_len=640, enable_title_band_rescue=False),
+                )
+                if ocr.error:
+                    ocr_err = str(ocr.error)
+                else:
+                    ocr_items: list[tuple[str, tuple[int, int, int, int]]] = []
+                    for item in ocr.boxes:
+                        bx0, by0, bx1, by1 = item["bbox_xyxy"]
+                        if bx0 >= cw or by0 >= ch or not item["recognition_ok"]:
+                            continue
+                        box = (
+                            max(cx0, round(bx0 + cx0) - 2),
+                            max(cy0, round(by0 + cy0) - 2),
+                            min(cx1, round(bx1 + cx0) + 2),
+                            min(cy1, round(by1 + cy0) + 2),
+                        )
+                        ocr_items.append((item["text"], box))
+                    rows, rejected = detect_guided_box_nontitle_exclusions(
+                        region.role, (x0, y0, x1, y1), ocr_items, (h, w)
+                    )
+            except Exception as exc:
+                ocr_err = f"{type(exc).__name__}: {exc}"
+            exclusions.append(rejected)
+            entry: dict[str, Any] = {
+                "role": region.role,
+                "guided_by": source_tag,
+                "local_ocr": rows,
+            }
+            if ocr_err:
+                entry["ocr_error"] = ocr_err
+            alignment.append(entry)
+
+        return self._segment_and_matte_regions(
+            rgb,
+            regions,
+            exclusions,
+            semantic={
+                "source": source_tag,
+                "title_boxes": [list(b) for b in title_boxes],
+                "subtitle_boxes": [list(b) for b in (subtitle_boxes or [])],
+            },
+            alignment=alignment,
+            started=started,
+            skip_empty_regions=True,
+        )
 
     @staticmethod
     def export(out_dir: Path, source: Path, result: TitleExtraction) -> Path:

@@ -1107,6 +1107,181 @@ def _build_diagnostic_panels(
     return comparison, closeup
 
 
+def merge_title_extraction_with_rescue(
+    local_res: Optional[Any],
+    rescued_res: Any,
+) -> tuple[Optional[Any], dict[str, Any]]:
+    """Selectively accept rescued title/subtitle layers per role without regressing intact local layers.
+
+    Rules:
+    - Evaluates `title` and `subtitle` independently so fixing a missing/broken subtitle NEVER
+      overwrites an already-complete local main title.
+    - When `local_res` has no valid layer for a role (missing or below min coverage), accept the
+      rescued layer if its coverage is within sane bounds (`[0.001, 0.45]` title, `[0.0005, 0.25]` subtitle).
+    - When `local_res` ALREADY has a valid layer for a role, accept the rescued replacement ONLY if
+      it preserves >=85% of the existing local strokes (with 1px edge tolerance) AND adds meaningful
+      missing strokes (>=12% area gain) without blowing up into artwork/credits (bounded area ratio
+      and role max coverage).
+    - If no role improved reliably, keep `local_res` untouched.
+    """
+    from poster_engine.typography.title_engine import TitleExtraction
+
+    role_bounds = {
+        "title": (0.001, 0.45, 2.80),
+        "subtitle": (0.0005, 0.25, 6.00),
+    }
+
+    accepted_roles: list[str] = []
+    kept_local_roles: list[str] = []
+    rejected_roles: dict[str, str] = {}
+
+    if local_res is None:
+        h, w = rescued_res.layers["combined"].shape[:2]
+        final_layers: dict[str, np.ndarray] = {
+            "title": np.zeros((h, w, 4), dtype=np.uint8),
+            "subtitle": np.zeros((h, w, 4), dtype=np.uint8),
+        }
+        final_regions = []
+        for role in ("title", "subtitle"):
+            lo, hi, _ = role_bounds[role]
+            r_layer = rescued_res.layers.get(role)
+            if r_layer is None:
+                continue
+            r_cov = float(np.mean(r_layer[:, :, 3] > 24))
+            if lo <= r_cov <= hi:
+                final_layers[role] = r_layer.copy()
+                final_regions.extend([r for r in rescued_res.regions if r.role == role])
+                accepted_roles.append(role)
+            elif r_cov > 0.0:
+                rejected_roles[role] = f"out_of_bounds_cov_{r_cov:.4f}"
+
+        if not accepted_roles:
+            return None, {
+                "accepted_roles": [],
+                "kept_local_roles": [],
+                "rejected_roles": rejected_roles,
+                "rescued": False,
+            }
+        sub_px = final_layers["subtitle"][:, :, 3] > 0
+        final_layers["title"][sub_px] = 0
+        combined = final_layers["title"].copy()
+        combined[sub_px] = final_layers["subtitle"][sub_px]
+        final_layers["combined"] = combined
+        merged_alignment = [
+            a for a in rescued_res.report.get("alignment", []) if a.get("role") in accepted_roles
+        ]
+        merged = TitleExtraction(
+            final_regions,
+            final_layers,
+            rescued_res.overlay.copy(),
+            {
+                **rescued_res.report,
+                "alignment": merged_alignment,
+                "rescue_merge": {
+                    "accepted_roles": accepted_roles,
+                    "kept_local_roles": [],
+                    "rejected_roles": rejected_roles,
+                },
+            },
+        )
+        return merged, {
+            "accepted_roles": accepted_roles,
+            "kept_local_roles": [],
+            "rejected_roles": rejected_roles,
+            "rescued": True,
+            "rescued_coverage": round(float(np.mean(combined[:, :, 3] > 24)), 5),
+        }
+
+    # Both local_res and rescued_res exist -> evaluate each role independently.
+    h, w = local_res.layers["combined"].shape[:2]
+    final_layers = {
+        "title": local_res.layers["title"].copy(),
+        "subtitle": local_res.layers["subtitle"].copy(),
+    }
+    final_regions = []
+    k3 = np.ones((3, 3), dtype=np.uint8)
+
+    for role in ("title", "subtitle"):
+        lo, hi, max_ratio = role_bounds[role]
+        loc_ly = local_res.layers.get(role)
+        res_ly = rescued_res.layers.get(role)
+        loc_bin = (loc_ly[:, :, 3] > 24) if loc_ly is not None else np.zeros((h, w), dtype=bool)
+        res_bin = (res_ly[:, :, 3] > 24) if res_ly is not None else np.zeros((h, w), dtype=bool)
+        loc_cov = float(np.mean(loc_bin))
+        res_cov = float(np.mean(res_bin))
+        loc_px = int(np.count_nonzero(loc_bin))
+        res_px = int(np.count_nonzero(res_bin))
+
+        if loc_cov < lo:
+            if lo <= res_cov <= hi:
+                final_layers[role] = res_ly.copy()
+                final_regions.extend([r for r in rescued_res.regions if r.role == role])
+                accepted_roles.append(role)
+            else:
+                if res_cov > 0.0:
+                    rejected_roles[role] = f"missing_local_but_rescued_out_of_bounds_{res_cov:.4f}"
+                final_regions.extend([r for r in local_res.regions if r.role == role])
+        else:
+            res_dil = cv2.dilate(res_bin.astype(np.uint8), k3) > 0
+            preserved = float(np.count_nonzero(loc_bin & res_dil)) / float(max(1, loc_px))
+            area_ratio = float(res_px) / float(max(1, loc_px))
+            max_expand_cov = hi if role == "title" else min(hi, 0.12)
+            if (
+                lo <= res_cov <= max_expand_cov
+                and preserved >= 0.85
+                and 1.12 <= area_ratio <= max_ratio
+            ):
+                final_layers[role] = res_ly.copy()
+                final_regions.extend([r for r in rescued_res.regions if r.role == role])
+                accepted_roles.append(role)
+            else:
+                kept_local_roles.append(role)
+                if res_px > 0:
+                    rejected_roles[role] = f"kept_local(preserved={preserved:.2f},ratio={area_ratio:.2f})"
+                final_regions.extend([r for r in local_res.regions if r.role == role])
+
+    if not accepted_roles:
+        return local_res, {
+            "accepted_roles": [],
+            "kept_local_roles": kept_local_roles,
+            "rejected_roles": rejected_roles,
+            "rescued": False,
+        }
+
+    sub_px = final_layers["subtitle"][:, :, 3] > 0
+    final_layers["title"][sub_px] = 0
+    combined = final_layers["title"].copy()
+    combined[sub_px] = final_layers["subtitle"][sub_px]
+    final_layers["combined"] = combined
+
+    merged_alignment = [
+        a for a in local_res.report.get("alignment", []) if a.get("role") not in accepted_roles
+    ] + [
+        a for a in rescued_res.report.get("alignment", []) if a.get("role") in accepted_roles
+    ]
+    merged = TitleExtraction(
+        final_regions,
+        final_layers,
+        local_res.overlay.copy(),
+        {
+            **local_res.report,
+            "alignment": merged_alignment,
+            "rescue_merge": {
+                "accepted_roles": accepted_roles,
+                "kept_local_roles": kept_local_roles,
+                "rejected_roles": rejected_roles,
+            },
+        },
+    )
+    return merged, {
+        "accepted_roles": accepted_roles,
+        "kept_local_roles": kept_local_roles,
+        "rejected_roles": rejected_roles,
+        "rescued": True,
+        "rescued_coverage": round(float(np.mean(combined[:, :, 3] > 24)), 5),
+    }
+
+
 class PosterCleanSceneEngine:
     """High-resolution local-crop poster title/text removal & clean scene reconstruction engine."""
 
@@ -1598,6 +1773,97 @@ class PosterCleanSceneEngine:
         )
         return clean_res, title_res
 
+    def clean_poster_with_title_audit(
+        self,
+        image_rgb: np.ndarray,
+        *,
+        cfg: Optional[CleanSceneConfig] = None,
+        title_audit_cfg: Optional[Any] = None,
+        task_id: Optional[str] = None,
+        title_engine: Optional[Any] = None,
+        title_auditor: Optional[Any] = None,
+        vision_budget: Optional[Any] = None,
+    ) -> tuple[CleanSceneResult, Optional[Any], dict[str, Any]]:
+        """Run MovieTitleEngine -> optional DeepSeek Vision title split audit & guided Hi-SAM rescue -> clean_scene.
+
+        When local title extraction fails (e.g. stylized anime calligraphy) or fails visual completeness
+        audit, DeepSeek Vision returns normalized title/subtitle boxes which ONLY guide local Hi-SAM +
+        alpha matting (never pasted directly as masks). Rescued title/subtitle layers are accepted
+        independently per role via `merge_title_extraction_with_rescue` so intact local layers are never
+        regressed. Fails cleanly back to local behavior on any error.
+        """
+        from poster_engine.layers.vision_assist import DeepSeekVisionTitleAuditor, VisionAssistConfig
+        from poster_engine.typography.title_engine import MovieTitleEngine
+
+        h, w = image_rgb.shape[:2]
+        engine = title_engine or MovieTitleEngine()
+        title_res = None
+        local_err: Optional[str] = None
+        try:
+            title_res = engine.extract(image_rgb)
+        except Exception as exc:
+            local_err = f"{type(exc).__name__}: {exc}"
+            title_res = None
+
+        audit_meta: dict[str, Any] = {"source": "skipped", "reason": "mode_off", "rescued": False}
+        va_cfg = title_audit_cfg if title_audit_cfg is not None else VisionAssistConfig(mode="off")
+        if getattr(va_cfg, "mode", "off") != "off":
+            auditor = title_auditor or DeepSeekVisionTitleAuditor(va_cfg, budget=vision_budget)
+            t_rgba = title_res.layers.get("title") if title_res is not None else None
+            s_rgba = title_res.layers.get("subtitle") if title_res is not None else None
+            dec = auditor.audit(
+                image_rgb,
+                title_rgba=t_rgba,
+                subtitle_rgba=s_rgba,
+                local_title_ok=title_res is not None,
+                local_error=local_err,
+                task_id=task_id,
+            )
+            audit_meta = {**dec.to_dict(), "local_error": local_err, "rescued": False}
+
+            if not dec.title_split_ok and dec.has_rescue_boxes():
+                try:
+                    rescued_res = engine.extract_from_guided_boxes(
+                        image_rgb,
+                        title_boxes=dec.title_boxes_xyxy,
+                        subtitle_boxes=dec.subtitle_boxes_xyxy,
+                    )
+                    merged_res, merge_info = merge_title_extraction_with_rescue(title_res, rescued_res)
+                    audit_meta["rescue_merge"] = merge_info
+                    if merge_info.get("rescued") and merged_res is not None:
+                        title_res = merged_res
+                        audit_meta["rescued"] = True
+                        audit_meta["rescued_coverage"] = merge_info.get("rescued_coverage")
+                    else:
+                        audit_meta["rescue_rejected"] = merge_info.get("rejected_roles") or "no_reliable_improvement"
+                except Exception as r_exc:
+                    audit_meta["rescue_error"] = f"{type(r_exc).__name__}: {r_exc}"
+
+        if title_res is not None:
+            region_boxes = [tuple(int(v) for v in r.bbox_xyxy) for r in title_res.regions]
+            excluded_boxes = [
+                tuple(int(v) for v in row["bbox_xyxy"])
+                for entry in title_res.report.get("alignment", [])
+                for row in entry.get("local_ocr", [])
+                if row.get("excluded") and row.get("bbox_xyxy") and len(row["bbox_xyxy"]) == 4
+            ]
+            clean_res = self.clean_from_title_layer(
+                image_rgb,
+                title_res.layers["combined"],
+                title_region_boxes=region_boxes,
+                excluded_neighbor_boxes=excluded_boxes or None,
+                cfg=cfg,
+            )
+        else:
+            clean_res = self.clean_from_title_layer(
+                image_rgb,
+                np.zeros((h, w, 4), dtype=np.uint8),
+                cfg=cfg,
+            )
+
+        clean_res.report["title_audit"] = audit_meta
+        return clean_res, title_res, audit_meta
+
     @staticmethod
     def export(
         out_dir: Path,
@@ -1710,4 +1976,31 @@ def find_existing_title_dir(
         return None
     verified.sort(key=lambda pair: pair[0], reverse=True)
     return verified[0][1]
+
+
+def should_reuse_clean_scene_cache(
+    clean_dir: Optional[Path],
+    title_audit_mode: str,
+) -> bool:
+    """Decide whether an existing clean_scene cache directory can be reused under `title_audit_mode`.
+
+    Unified across CLI (`run_anime_depth.py`), verification (`verify_anime_depth.py`), and Poster Lab (`app.py`):
+    - `off`: always reuse existing clean_dir if present.
+    - `per_image`: NEVER skip title audit; always rebuild/audit cleanly (still hits `title_audit_{task_id}.json` cache).
+    - `cost_saver`: reuse existing clean_dir ONLY if its manifest links to an existing `title_rgba.png`.
+    """
+    if clean_dir is None:
+        return False
+    if title_audit_mode == "per_image":
+        return False
+    if title_audit_mode == "off":
+        return True
+    cm_path = clean_dir / "clean_scene_manifest.json"
+    if not cm_path.is_file():
+        return False
+    try:
+        td_str = json.loads(cm_path.read_text(encoding="utf-8")).get("title_dir")
+        return bool(td_str and (Path(td_str) / "title_rgba.png").is_file())
+    except Exception:
+        return False
 

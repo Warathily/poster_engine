@@ -941,12 +941,16 @@ class LiveActionDepthEngine:
                 cand_s_local_snapshot = cand_s.copy()
                 ok_local_snapshot = ok
 
-                # 2c. Optional DeepSeek Vision Subject Audit (standalone cloud module; off by default)
+                # 2c..2e. Unified cloud-guided + local person-completeness modification stage.
+                # Keep local snapshot before ANY cloud-guided edit; validate ONCE after all edits
+                # complete so a failed missed-region edit reverts immediately even when person_instances is empty!
                 vision_audit_meta: dict[str, Any] = {"source": "skipped", "reason": "mode_off"}
                 missed_redet_meta: dict[str, Any] = {"skipped": True}
                 missed_seg_meta: dict[str, Any] = {"skipped": True}
+                rescue_meta: dict[str, Any] = {"skipped": True}
                 forced_include_ids: set[int] = set()
                 forced_exclude_ids: set[int] = set()
+                modified_by_assist = False
 
                 if cfg.scene_mode == "character" and cfg.vision_assist.mode != "off":
                     auditor = (
@@ -983,7 +987,11 @@ class LiveActionDepthEngine:
                                 pdet_loc.unload()
                         else:
                             new_persons = []
-                            missed_redet_meta = {"regions_checked": len(audit_dec.missed_subject_boxes_xyxy), "persons_found": 0, "skipped_precomputed": True}
+                            missed_redet_meta = {
+                                "regions_checked": len(audit_dec.missed_subject_boxes_xyxy),
+                                "persons_found": 0,
+                                "skipped_precomputed": True,
+                            }
 
                         # Register newly detected persons & mark them for completeness rescue
                         for np_inst in new_persons:
@@ -1011,13 +1019,10 @@ class LiveActionDepthEngine:
                                 unresolved_boxes,
                                 segmenter=seg,
                             )
-                            ok_after_missed, reason_after_missed = _validate_birefnet_mask(cand_s)
-                            if ok_after_missed:
-                                ok, reason = ok_after_missed, reason_after_missed
+                            modified_by_assist = True
 
                 # 2e. Existing local person-completeness rescue (with optional guided include/exclude)
-                rescue_meta: dict[str, Any] = {"skipped": True}
-                if (ok or forced_include_ids) and person_instances and cfg.enable_person_completeness_guard:
+                if (ok or forced_include_ids or modified_by_assist) and person_instances and cfg.enable_person_completeness_guard:
                     cand_s, rescue_meta = complete_subject_alpha_with_persons(
                         clean_scene_rgb,
                         cand_s,
@@ -1026,13 +1031,18 @@ class LiveActionDepthEngine:
                         forced_include_ids=forced_include_ids or None,
                         forced_exclude_ids=forced_exclude_ids or None,
                     )
-                    # Re-validate after rescue; fall back to clean local snapshot if rescue over-grabbed canvas
+                    modified_by_assist = True
+
+                # Unified post-modification validation & guaranteed fallback to local snapshot
+                assist_reverted_reason: Optional[str] = None
+                if modified_by_assist:
                     ok_post, reason_post = _validate_birefnet_mask(cand_s)
                     if ok_post:
                         ok, reason = True, None
                     elif ok_local_snapshot:
                         cand_s = cand_s_local_snapshot
                         ok, reason = True, None
+                        assist_reverted_reason = reason_post
                         rescue_meta["reverted_to_local_snapshot"] = reason_post
                     else:
                         ok, reason = ok_post, f"post_rescue_{reason_post}"
@@ -1042,6 +1052,8 @@ class LiveActionDepthEngine:
                     **s_meta,
                     "valid": ok,
                     "reject_reason": reason,
+                    "vision_assist_reverted": bool(assist_reverted_reason),
+                    "vision_assist_revert_reason": assist_reverted_reason,
                     "person_detector": person_det_meta,
                     "vision_assist": vision_audit_meta,
                     "missed_region_redetection": missed_redet_meta,

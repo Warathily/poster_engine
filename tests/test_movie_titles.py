@@ -13,11 +13,14 @@ from PIL import Image
 from poster_engine.typography.title_engine import (
     MovieTitleEngine,
     TitleExtraction,
+    build_component_exclusion_mask,
     classify_title_ocr_exclusions,
     filter_non_subtitle_regions,
     matte_title_crop,
     merge_tiled_logits,
+    prune_stray_alpha_components,
     recover_outer_bevel_support,
+    refine_alpha_edges,
 )
 from poster_engine.typography.title_locator import (
     TitleRegion,
@@ -277,6 +280,72 @@ class MovieTitleContracts(unittest.TestCase):
         self.assertTrue(by_text["RALPH FIENNES"])
         self.assertTrue(by_text["EDWARD NORTON"])
         self.assertEqual(len(rejected), 2)
+
+    def test_prune_stray_alpha_removes_border_debris_but_keeps_interior_dots(self):
+        alpha = np.zeros((160, 400), np.float32)
+        # Two major letters in y=40..140
+        alpha[40:140, 30:110] = 1.0
+        alpha[40:140, 260:340] = 1.0
+        # Legitimate small interior dot (like DUNE's planet dot inside 'E') at y=85..93
+        alpha[85:93, 295:303] = 1.0
+        # Border-clipped tagline sliver at y=0..6 and isolated speck at y=12..16
+        alpha[0:6, 180:185] = 1.0
+        alpha[12:16, 200:208] = 1.0
+        cleaned = prune_stray_alpha_components(alpha)
+        self.assertEqual(float(cleaned[2, 182]), 0.0)
+        self.assertEqual(float(cleaned[14, 204]), 0.0)
+        self.assertEqual(float(cleaned[89, 299]), 1.0)
+        self.assertEqual(float(cleaned[90, 70]), 1.0)
+
+    def test_outer_rim_decontamination_strips_background_colored_halo(self):
+        # Dark bronze stroke on bright cyan sky with 1px cyan-tinted perimeter pixel.
+        rgb = np.full((60, 120, 3), (150, 180, 180), np.uint8)
+        rgb[15:45, 25:95] = (40, 25, 18)
+        # Simulate cyan background bleed on the top 1px perimeter of the stroke
+        rgb[15, 25:95] = (120, 145, 145)
+        prob = np.zeros((60, 120), np.float32)
+        prob[15:45, 25:95] = 0.95
+        edge_alpha = np.zeros((60, 120), np.float32)
+        edge_alpha[15:45, 25:95] = 1.0
+        rgba = matte_title_crop(rgb, prob, edge_alpha=edge_alpha)
+        # The cyan halo on y=15 must be replaced toward dark bronze, not stay cyan (B=145).
+        self.assertLess(int(rgba[15, 60, 2]), 60)
+
+    def test_excluded_tagline_tokens_bridge_horizontally_over_missed_thin_letters(self):
+        _, _, rejected, _ = classify_title_ocr_exclusions(
+            "title",
+            "DUNE",
+            (351, 1496, 1281, 1620),
+            [
+                ("T", (587, 1453, 616, 1489)),
+                ("B", (714, 1453, 747, 1491)),
+                ("G", (853, 1453, 892, 1487)),
+                ("S", (1072, 1453, 1106, 1490)),
+            ],
+            (2048, 1638),
+        )
+        # Bridged box should span across x=587..1106, covering missed 'I' at x=940, y=1470.
+        covered = any(x0 <= 940 <= x1 and y0 <= 1470 <= y1 for x0, y0, x1, y1 in rejected)
+        self.assertTrue(covered, rejected)
+
+    def test_component_aware_exclusion_removes_credit_line_without_clipping_adjacent_title(self):
+        # Credit letters sit at y=0..17; title letters sit at y=18..72;
+        # loose OCR credit box extends down to y=24, grazing top 6px of title letters
+        # and bridging one credit glyph touching a title letter at y=17..18.
+        prob = np.zeros((100, 120), np.float32)
+        prob[0:17, 10:22] = 0.95   # Credit glyph 1 (100% inside box)
+        prob[0:17, 30:42] = 0.95   # Credit glyph 2 (100% inside box)
+        prob[18:72, 10:26] = 0.95  # Title glyph 1 (grazed y=18..24 -> ~11% overlap)
+        prob[0:72, 60:74] = 0.95   # Credit glyph touching title glyph at y=17..18 (~33% overlap)
+        excl = build_component_exclusion_mask(prob, [(5, 0, 100, 24)], offset_xy=(0, 0))
+        # Credit glyphs fully removed
+        self.assertTrue(np.all(excl[0:17, 10:22]))
+        self.assertTrue(np.all(excl[0:17, 30:42]))
+        self.assertTrue(np.all(excl[0:17, 60:74]))
+        # Title glyph 1 top y=18..24 is completely protected (not decapitated!)
+        self.assertFalse(np.any(excl[18:72, 10:26]))
+        # Merged title glyph 2 below credit ink bottom (y=18..72) is completely protected!
+        self.assertFalse(np.any(excl[18:72, 60:74]))
 
 
 if __name__ == "__main__":

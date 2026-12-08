@@ -18,11 +18,15 @@
   - `merge_global_and_zoom_regions`（`title_locator.py`）：全局与放大结果合并时去重同名/高重叠的重复 `subtitle`（修复《重庆森林》主副重复），并在同一主标题放大收紧水平跨度时保留全局更宽的 `x0..x1`（结合宽标题按宽度 4% 水平安全边距，完整恢复《沙丘》右侧字母 `E`）。
   - `filter_non_subtitle_regions`（`title_engine.py`）：过滤模型误标为 `subtitle` 的导演署名、宣传语与片厂标语（修复《盗梦空间》`FROM THE DIRECTOR OF THE DARK KNIGHT`、《荒野猎人》`INSPIRED BY TRUE EVENTS`、《楚门的世界》`THE STORY OF A LIFETIME`），并确保被丢弃的误标框若与未排除的主标题 OCR 框重叠时绝不裁伤主标题。
   - 拱形/宽框内无关小字剔除（`classify_title_ocr_exclusions`）：当主标题 OCR 覆盖率 ≥ 80% 时，剔除框内不与同尺度主标题碰撞的独立小字（彻底清除《布达佩斯大饭店》拱形标题框内全部 10 条演员/角色名）。
+- **边缘去毛边锯齿与杂项清理（第三轮，[title_engine.py](file:///g:/闪卡/poster_engine/typography/title_engine.py)）**：
+  - `refine_alpha_edges`：仅在极窄边缘带执行 RGB 引导滤波（`radius=2, eps=0.004`）与紧致抗锯齿斜坡（`0.06..0.94`），让 Alpha 边缘贴合原图字形轮廓、压平神经掩码微锯齿，同时保留原图本身的手写/书法笔锋。
+  - `matte_title_crop` 边缘带去色溢：对最外 1 px 不透明边及半透明边缘中偏向背景色的像素替换为内部前景色，消除青色天空边（《沙丘》）、绿草边（《寄生虫》）等彩色光晕。
+  - `classify_title_ocr_exclusions` 排除行水平桥接 + `build_component_exclusion_mask` 连通分量精准排除 + `prune_stray_alpha_components` 边界微碎片清理：先对标题核心外的同行排除 OCR 框做水平桥接（覆盖漏识的细笔画 `I`）；排除署名/片厂框时按笔画连通分量重叠率判断（≥50% 整字清除、<25% 整字保护、粘连字按同行署名真实墨迹边界精确切分），彻底解决《流浪地球》上方 `A FRANTGWO FILM` 宽松排除框切伤下方 `WANDERING` 字母顶部的问题；抠图后再清理边界微碎片并保主字母带内有效小点（如《沙丘》`E` 中间圆点与 `i/j` 字母点）。
 
 ## 实际验证结果（2026-12-08 续测）
 
-- **单元测试**：`F:\CondaEnvs\poster_engine_venv\Scripts\python.exe -m unittest discover -s tests -v` — **16 项全部通过（0 失败）**。新增覆盖片厂同行排除、分块断笔保留、外描边恢复门控、低 Alpha 抗彩噪、短副标题核验、主副去重与宽标题跨度保留、伪副标题过滤、拱形框内小字剔除。
-- **4 张核心 GPU 回归（含像素级视觉断言）**：`scripts/verify_movie_titles.py` — **4/4 通过**（二轮优化后复跑仍 4/4 零退化），并人工逐张复核最新 `title_closeup.png`：
+- **单元测试**：`F:\CondaEnvs\poster_engine_venv\Scripts\python.exe -m unittest discover -s tests -v` — **20 项全部通过（0 失败）**。新增覆盖片厂同行排除、分块断笔保留、外描边恢复门控、低 Alpha 抗彩噪、短副标题核验、主副去重与宽标题跨度保留、伪副标题过滤、拱形框内小字剔除、边界微碎片清理（保内点）、边缘去色溢、排除行水平桥接与连通分量排除保护。
+- **4 张核心 GPU 回归（含像素级视觉断言）**：`scripts/verify_movie_titles.py` — **4/4 通过**（三轮优化后复跑仍 4/4 零退化），并人工逐张复核最新 `title_closeup.png`：
   - `02_lotr_fellowship`（53.1s）：主副标题转录准确，宣传语/演员表 0 混入，副标题背景透明干净（无黑底方框）。
   - `04_dark`（~48s）：`D` 左侧竖笔完整恢复，边缘清晰无彩噪。
   - `07_avengers_endgame`（47.3s）：`MARVEL STUDIOS` 残留 `0 px`，金色金属外描边完整恢复（保留 16,958 px 暖金属边缘像素），`ENDGAME` 清晰无底栏演职员表。

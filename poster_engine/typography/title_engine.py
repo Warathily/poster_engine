@@ -183,6 +183,183 @@ def merge_tiled_logits(
     return np.where(valid & (~tile_near), np.maximum(merged, global_logits), merged)
 
 
+def _guided_filter_gray(guide_gray: np.ndarray, src: np.ndarray, radius: int = 2, eps: float = 0.004) -> np.ndarray:
+    """Fast O(N) edge-preserving guided filter using OpenCV box filters."""
+    k = (2 * radius + 1, 2 * radius + 1)
+    mean_i = cv2.boxFilter(guide_gray, cv2.CV_32F, k)
+    mean_p = cv2.boxFilter(src, cv2.CV_32F, k)
+    mean_ip = cv2.boxFilter(guide_gray * src, cv2.CV_32F, k)
+    cov_ip = mean_ip - mean_i * mean_p
+    mean_ii = cv2.boxFilter(guide_gray * guide_gray, cv2.CV_32F, k)
+    var_i = mean_ii - mean_i * mean_i
+    a = cov_ip / (var_i + eps)
+    b = mean_p - a * mean_i
+    mean_a = cv2.boxFilter(a, cv2.CV_32F, k)
+    mean_b = cv2.boxFilter(b, cv2.CV_32F, k)
+    return np.clip(mean_a * guide_gray + mean_b, 0.0, 1.0)
+
+
+def refine_alpha_edges(rgb: np.ndarray, alpha: np.ndarray) -> np.ndarray:
+    """Snap neural alpha edges to the RGB glyph contour and suppress soft boundary jaggies.
+
+    Operates strictly inside a narrow boundary band around existing alpha so solid
+    interiors stay opaque (1.0), far background stays 0.0, and intentional brush
+    edges present in the RGB image are faithfully preserved.
+    """
+    a = np.clip(alpha.astype(np.float32), 0.0, 1.0)
+    if not np.any(a > 0.02):
+        return a
+    solid = a >= 0.95
+    deep_core = cv2.erode(solid.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    support_dil = cv2.dilate((a > 0.02).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    near_edge = support_dil & (~deep_core)
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+    guided = _guided_filter_gray(gray, a, radius=2, eps=0.004)
+    blended = np.where(near_edge, 0.70 * guided + 0.30 * a, a)
+    blended[deep_core] = 1.0
+    outer_guard = cv2.dilate((a > 0.02).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    blended[~outer_guard] = 0.0
+    lo, hi = 0.06, 0.94
+    crisp = np.clip((blended - lo) / (hi - lo), 0.0, 1.0)
+    return np.where(blended <= lo, 0.0, np.where(blended >= hi, 1.0, crisp)).astype(np.float32)
+
+
+def build_component_exclusion_mask(
+    probability: np.ndarray,
+    rejected_boxes: list[tuple[int, int, int, int]],
+    offset_xy: tuple[int, int] = (0, 0),
+) -> np.ndarray:
+    """Build a pixel mask for OCR-rejected credit/studio lines without clipping adjacent title glyphs.
+
+    Uses connected components of the stroke probability map so that:
+    - Glyphs mostly inside a rejected box (overlap >= 0.50) are removed in full.
+    - Title glyphs merely grazed by a loose OCR box (overlap < 0.25) are protected.
+    - A merged component touching a rejected line (0.25 <= overlap < 0.50) is cut at
+      the true ink boundary of the rejected line's sibling glyphs rather than the
+      loose padded OCR rectangle.
+    """
+    h, w = probability.shape
+    if not rejected_boxes:
+        return np.zeros((h, w), dtype=bool)
+    ox, oy = offset_xy
+    rel_boxes: list[tuple[int, int, int, int]] = []
+    raw_excl = np.zeros((h, w), dtype=bool)
+    for bx0, by0, bx1, by1 in rejected_boxes:
+        rx0, ry0 = max(0, bx0 - ox), max(0, by0 - oy)
+        rx1, ry1 = max(0, min(w, bx1 - ox)), max(0, min(h, by1 - oy))
+        if rx0 < rx1 and ry0 < ry1:
+            rel_boxes.append((rx0, ry0, rx1, ry1))
+            raw_excl[ry0:ry1, rx0:rx1] = True
+    if not rel_boxes:
+        return raw_excl
+
+    support = (probability >= 0.5).astype(np.uint8)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(support, connectivity=8)
+    if count <= 1:
+        return raw_excl
+
+    remove_core = np.zeros((h, w), dtype=bool)
+    protected = np.zeros((h, w), dtype=bool)
+    ambiguous_ids: list[int] = []
+    excluded_ids: list[int] = []
+
+    for cid in range(1, count):
+        area = int(stats[cid, cv2.CC_STAT_AREA])
+        if area <= 0:
+            continue
+        comp = labels == cid
+        ov = int(np.count_nonzero(comp & raw_excl))
+        if ov == 0:
+            protected |= comp
+            continue
+        frac = ov / area
+        if frac >= 0.50:
+            remove_core |= comp
+            excluded_ids.append(cid)
+        elif frac < 0.25:
+            protected |= comp
+        else:
+            ambiguous_ids.append(cid)
+
+    # For merged components (e.g. a credit glyph touching the top of a title letter by 1px),
+    # clip each rejected box vertically to the actual ink span of its clearly-excluded siblings.
+    if ambiguous_ids:
+        tight_excl = np.zeros((h, w), dtype=bool)
+        for rx0, ry0, rx1, ry1 in rel_boxes:
+            sib_ys_top, sib_ys_bot = [], []
+            for cid in excluded_ids:
+                cx = stats[cid, cv2.CC_STAT_LEFT]
+                cy = stats[cid, cv2.CC_STAT_TOP]
+                cw = stats[cid, cv2.CC_STAT_WIDTH]
+                ch = stats[cid, cv2.CC_STAT_HEIGHT]
+                if max(cx, rx0) < min(cx + cw, rx1) and max(cy, ry0) < min(cy + ch, ry1):
+                    sib_ys_top.append(cy)
+                    sib_ys_bot.append(cy + ch)
+            if sib_ys_top:
+                ty0 = max(ry0, min(sib_ys_top))
+                ty1 = min(ry1, max(sib_ys_bot))
+                tight_excl[ty0:ty1, rx0:rx1] = True
+            else:
+                tight_excl[ry0:ry1, rx0:rx1] = True
+        for cid in ambiguous_ids:
+            comp = labels == cid
+            remove_core |= comp & tight_excl
+            protected |= comp & (~tight_excl)
+
+    # Expand removal by 2px to also clear soft anti-aliased fringes of removed glyphs,
+    # while never encroaching on protected title pixels (or their 1px edge).
+    dil_remove = cv2.dilate(remove_core.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    prot_guard = cv2.dilate(protected.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    # Also include empty background inside raw_excl (outside protected strokes) so
+    # sub-threshold credit wisps are zeroed too.
+    return (remove_core | ((dil_remove | raw_excl) & (~prot_guard)))
+
+
+def prune_stray_alpha_components(alpha: np.ndarray) -> np.ndarray:
+    """Remove border-clipped fragments and isolated out-of-band micro-debris.
+
+    Preserves legitimate small glyph marks inside or adjacent to the main title
+    letter band (such as the dot inside DUNE's 'E', periods, and dots on 'i'/'j').
+    """
+    h, _ = alpha.shape
+    mask_u8 = (alpha > 0.05).astype(np.uint8)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask_u8, connectivity=8)
+    if count <= 2:
+        return alpha
+    areas = stats[1:, cv2.CC_STAT_AREA]
+    total_area = int(np.sum(areas))
+    max_area = int(np.max(areas))
+    major_ids = [
+        i for i in range(1, count)
+        if stats[i, cv2.CC_STAT_AREA] >= max(64, int(0.015 * total_area), int(0.10 * max_area))
+    ]
+    if not major_ids:
+        return alpha
+    median_major = float(np.median([stats[i, cv2.CC_STAT_AREA] for i in major_ids]))
+    main_y0 = min(int(stats[i, cv2.CC_STAT_TOP]) for i in major_ids)
+    main_y1 = max(int(stats[i, cv2.CC_STAT_TOP] + stats[i, cv2.CC_STAT_HEIGHT]) for i in major_ids)
+    band_h = max(1, main_y1 - main_y0)
+    major_mask = np.isin(labels, major_ids).astype(np.uint8)
+    dist_to_major = cv2.distanceTransform(1 - major_mask, cv2.DIST_L2, 3)
+
+    cleaned = alpha.copy()
+    for i in range(1, count):
+        if i in major_ids:
+            continue
+        _, y, _, ch, area = stats[i]
+        if area >= 0.05 * median_major and area >= 0.02 * total_area:
+            continue
+        touches_tb = (y <= 1) or (y + ch >= h - 1)
+        if touches_tb and ch < 0.25 * h and ch < 0.35 * band_h:
+            cleaned[labels == i] = 0.0
+            continue
+        out_of_band = (y + ch < main_y0 - 4) or (y > main_y1 + 4)
+        min_dist = float(np.min(dist_to_major[labels == i]))
+        if out_of_band and min_dist > max(10.0, 0.12 * band_h):
+            cleaned[labels == i] = 0.0
+    return cleaned
+
+
 def matte_title_crop(rgb: np.ndarray, probability: np.ndarray, radius: int = 2,
                      edge_alpha: np.ndarray | None = None) -> np.ndarray:
     """Separate stroke support from edge opacity; retain original RGB in solid cores.
@@ -218,19 +395,33 @@ def matte_title_crop(rgb: np.ndarray, probability: np.ndarray, radius: int = 2,
     if edge_alpha is not None:
         alpha = np.clip(edge_alpha, 0, 1).astype(np.float32).copy()
         alpha[inside] = 1.0
+        alpha = refine_alpha_edges(rgb, alpha)
+        alpha = prune_stray_alpha_components(alpha)
+        # Re-estimate local background outside the final refined alpha support.
+        bg_hole = (alpha > 0.01).astype(np.uint8) * 255
+        background = cv2.inpaint(rgb, bg_hole, 3, cv2.INPAINT_TELEA).astype(np.float32)
     alpha[alpha < 1 / 255] = 0
     a = alpha[:, :, None]
-    # Bleed foreground color from final opaque ink (captures colored outlines
-    # such as STAR WARS yellow rims rather than only inner letter fills), and
-    # regularize low-alpha unmixing to prevent 20x noise speckles on textured backdrops.
-    opaque_fg = alpha >= 0.90
-    fg_prior = bleed_foreground_colors_distance_transform(
-        rgb, opaque_fg if np.any(opaque_fg) else seeds, 16
-    )
-    recovered = np.clip((image - (1 - a) * background) / np.maximum(a, 0.20), 0, 255)
-    w_rec = np.clip((alpha - 0.25) / 0.55, 0.0, 1.0)[:, :, None]
+    # Bleed foreground color from eroded opaque ink so 1px outer rim pixels do not
+    # carry background tint into semi-transparent edges; regularize low-alpha unmixing.
+    opaque_fg = alpha >= 0.92
+    eroded_fg = cv2.erode(opaque_fg.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    fg_seed = eroded_fg if np.any(eroded_fg) else (opaque_fg if np.any(opaque_fg) else seeds)
+    fg_prior = bleed_foreground_colors_distance_transform(rgb, fg_seed, 16)
+    recovered = np.clip((image - (1 - a) * background) / np.maximum(a, 0.25), 0, 255)
+    w_rec = np.clip((alpha - 0.30) / 0.55, 0.0, 1.0)[:, :, None]
     unmixed = w_rec * recovered + (1.0 - w_rec) * fg_prior
-    foreground = np.where((alpha >= 0.98)[:, :, None], image, unmixed)
+    foreground = np.where((alpha >= 0.96)[:, :, None], image, unmixed)
+    if edge_alpha is not None and np.any(eroded_fg):
+        # Decontaminate the outermost 1px opaque perimeter and any semi-transparent
+        # edge pixel whose unmixed color is still pulled closer to background than
+        # to the interior ink (eliminates cyan sky / green grass halos).
+        edge_zone = (opaque_fg & (~eroded_fg)) | ((alpha > 0) & (alpha < 0.96))
+        dist_to_bg = np.linalg.norm(foreground - background, axis=2)
+        dist_to_fg = np.linalg.norm(foreground - fg_prior, axis=2)
+        fg_bg_sep = np.linalg.norm(fg_prior - background, axis=2)
+        contaminated_rim = edge_zone & (fg_bg_sep > 35.0) & (dist_to_bg < dist_to_fg * 1.15)
+        foreground = np.where(contaminated_rim[:, :, None], fg_prior, foreground)
     # Bleed only fully transparent pixels. Never overwrite an existing soft edge.
     bled = bleed_foreground_colors_distance_transform(foreground, alpha > 0, 8)
     return np.concatenate([np.rint(bled).astype(np.uint8), np.rint(alpha * 255).astype(np.uint8)[:, :, None]], axis=2)
@@ -352,6 +543,55 @@ def classify_title_ocr_exclusions(
         row.pop("non_title_label", None)
     for row in rows:
         row.pop("non_title_label", None)
+
+    # Bridge horizontal runs of 2+ excluded OCR boxes lying outside the title's
+    # vertical core (e.g. spaced taglines like "IT BEGINS" where thin 'I' letters
+    # were skipped by OCR) so missed glyphs on the same excluded line are removed.
+    if role == "title" and len(rejected) >= 2:
+        protected = [r["bbox_xyxy"] for r in rows if not r["excluded"]]
+        outside_excl = [
+            b for b in rejected
+            if ((b[1] + b[3]) / 2 < y0 or (b[1] + b[3]) / 2 >= y1)
+        ]
+        used = [False] * len(outside_excl)
+        bridged: list[tuple[int, int, int, int]] = []
+        for idx, b in enumerate(outside_excl):
+            if used[idx]:
+                continue
+            used[idx] = True
+            group = [b]
+            bh = max(1, b[3] - b[1])
+            bcy = (b[1] + b[3]) / 2
+            for j in range(idx + 1, len(outside_excl)):
+                if used[j]:
+                    continue
+                ob = outside_excl[j]
+                oh = max(1, ob[3] - ob[1])
+                ocy = (ob[1] + ob[3]) / 2
+                if abs(ocy - bcy) <= max(bh, oh) * 0.45 and 0.45 <= bh / oh <= 2.2:
+                    used[j] = True
+                    group.append(ob)
+            if len(group) >= 2:
+                pad_h = max(4, round(bh * 0.15))
+                span = (
+                    max(0, min(g[0] for g in group) - pad_h),
+                    max(0, min(g[1] for g in group) - 3),
+                    min(w, max(g[2] for g in group) + pad_h),
+                    min(h, max(g[3] for g in group) + 3),
+                )
+                # Clip the bridged strip so it never encroaches into the title's
+                # core vertical span or any non-excluded OCR box.
+                if span[3] > y0 and (span[1] + span[3]) / 2 < y0:
+                    span = (span[0], span[1], span[2], min(span[3], y0))
+                elif span[1] < y1 and (span[1] + span[3]) / 2 >= y1:
+                    span = (span[0], max(span[1], y1), span[2], span[3])
+                overlaps_prot = any(
+                    max(span[0], px0) < min(span[2], px1) and max(span[1], py0) < min(span[3], py1)
+                    for px0, py0, px1, py1 in protected
+                )
+                if span[0] < span[2] and span[1] < span[3] and not overlaps_prot:
+                    bridged.append(span)
+        rejected.extend(bridged)
     return rows, matches, rejected, covered_text
 
 
@@ -517,12 +757,13 @@ class MovieTitleEngine:
                 prob, count = self._local_probability(crop, region.role, self.profile.max_tiles - used_tiles)
                 used_tiles += count
                 probability = prob[y0-cy0:y1-cy0, x0-cx0:x1-cx0].copy()
+                excl_mask = build_component_exclusion_mask(probability, rejected, offset_xy=(x0, y0))
                 if region.role == "title":
-                    rejected = rejected + [r.bbox_xyxy for r in regions if r.role == "subtitle"]
-                for bx0, by0, bx1, by1 in rejected:
-                    probability[max(0,by0-y0):max(0,min(y1,by1)-y0),
-                                max(0,bx0-x0):max(0,min(x1,bx1)-x0)] = 0
-                patches.append((region, probability, rejected))
+                    for bx0, by0, bx1, by1 in [r.bbox_xyxy for r in regions if r.role == "subtitle"]:
+                        excl_mask[max(0, by0 - y0) : max(0, min(y1, by1) - y0),
+                                  max(0, bx0 - x0) : max(0, min(x1, bx1) - x0)] = True
+                probability[excl_mask] = 0
+                patches.append((region, probability, excl_mask))
             segment_peak = torch.cuda.max_memory_allocated() / 2**20
         finally:
             self.segmenter.unload()
@@ -530,19 +771,15 @@ class MovieTitleEngine:
         matter = TitleBoundaryMatter()
         torch.cuda.reset_peak_memory_stats()
         try:
-            for region, prob, rejected in patches:
+            for region, prob, excl_mask in patches:
                 x0, y0, x1, y1 = region.bbox_xyxy
                 crop = rgb[y0:y1, x0:x1]
                 prob = restore_flat_ink_support(crop, prob)
                 if region.role == "title":
                     prob = recover_outer_bevel_support(crop, prob)
-                for bx0, by0, bx1, by1 in rejected:
-                    prob[max(0, by0 - y0) : max(0, min(y1, by1) - y0),
-                         max(0, bx0 - x0) : max(0, min(x1, bx1) - x0)] = 0
+                prob[excl_mask] = 0
                 edge_alpha = matter.predict(crop, prob, bbox_xyxy=(x0, y0, x1, y1), full_rgb=rgb)
-                for bx0, by0, bx1, by1 in rejected:
-                    edge_alpha[max(0, by0 - y0) : max(0, min(y1, by1) - y0),
-                               max(0, bx0 - x0) : max(0, min(x1, bx1) - x0)] = 0
+                edge_alpha[excl_mask] = 0
                 layers[region.role][y0:y1, x0:x1] = matte_title_crop(
                     crop, prob, self.profile.boundary_radius, edge_alpha=edge_alpha,
                 )

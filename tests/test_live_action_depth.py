@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from poster_engine.io_utils import write_image_rgb, write_json
+from poster_engine.lab.multilayer_webgl import build_multilayer_webgl_html, render_multilayer_parallax_view
 from poster_engine.layers.live_action_depth import (
     LiveActionDepthConfig,
     LiveActionDepthEngine,
@@ -215,6 +216,184 @@ class TestLiveActionDepthEngine(unittest.TestCase):
             write_json(d_all / "clean_scene_manifest.json", {"ok": True})
             self.assertEqual(find_existing_clean_scene_dir("sample", preferred_scope="all_text", outputs_root=root), d_all)
             self.assertEqual(find_existing_clean_scene_dir("sample", preferred_scope="title_only", outputs_root=root), d_title)
+
+    def test_character_mode_never_splits_high_span_subject_and_safe_single_plane_fallback(self) -> None:
+        h, w = 200, 180
+        clean = np.full((h, w, 3), (40, 60, 90), dtype=np.uint8)
+        clean[30:170, 50:130] = (190, 150, 130)
+
+        # Subject spans huge internal depth range (0.15 -> 0.95, span=0.80 > 0.36)
+        raw_d = np.full((h, w), 0.10, dtype=np.float32)
+        raw_d[30:100, 50:130] = 0.95
+        raw_d[100:170, 50:130] = 0.20
+
+        subj = np.zeros((h, w), dtype=np.float32)
+        subj[30:170, 50:130] = 1.0
+
+        engine = LiveActionDepthEngine(device="cpu")
+        cfg = LiveActionDepthConfig.anti_tear_debug(device="cpu", inpaint_backend="opencv_fast")
+
+        # 1. Valid subject -> MUST stay intact as subject_locked_2plane with allow_depth_warp=False
+        res = engine.process_clean_scene(
+            clean,
+            cfg=cfg,
+            precomputed_raw_depth=raw_d,
+            precomputed_near_is_larger=True,
+            precomputed_subject_alpha=subj,
+        )
+        self.assertEqual(res.metrics["strategy"], "subject_locked_2plane")
+        self.assertEqual(res.metrics["spatial_layer_count"], 2)
+        fg = next(ly for ly in res.sharp_stack.layers if ly.name == "fg_subject")
+        bg = next(ly for ly in res.sharp_stack.layers if ly.name == "bg_scene")
+        self.assertFalse(fg.allow_depth_warp)
+        self.assertFalse(fg.is_rigid)
+        self.assertTrue(bg.allow_depth_warp)
+
+        # 2. Invalid/empty subject -> MUST degrade safely to safe_single_plane (1 spatial layer)
+        empty_subj = np.zeros((h, w), dtype=np.float32)
+        res_fallback = engine.process_clean_scene(
+            clean,
+            cfg=cfg,
+            precomputed_raw_depth=raw_d,
+            precomputed_near_is_larger=True,
+            precomputed_subject_alpha=empty_subj,
+        )
+        self.assertEqual(res_fallback.metrics["strategy"], "safe_single_plane")
+        self.assertEqual(res_fallback.metrics["spatial_layer_count"], 1)
+        self.assertEqual(res_fallback.sharp_stack.layers[0].name, "scene_plane")
+
+    def test_allow_depth_warp_false_locks_character_shape_in_cpu_webgl_and_uniform_bokeh(self) -> None:
+        h, w = 160, 160
+        bg_rgba = np.full((h, w, 4), (30, 50, 110, 255), dtype=np.uint8)
+        bg_d = np.full((h, w), 0.15, dtype=np.float32)
+
+        # Crisp checkerboard character with wildly varying internal depth map (face=0.80, shoulder=0.15)
+        yy, xx = np.indices((h, w))
+        checker = (((yy // 6) + (xx // 6)) % 2).astype(np.uint8)
+        fg_rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        fg_rgba[30:130, 45:115, :3] = np.where(checker[30:130, 45:115, None] > 0, 230, 40)
+        fg_rgba[30:130, 45:115, 3] = 255
+        wild_d = np.full((h, w), 0.80, dtype=np.float32)
+        wild_d[80:, :] = 0.15  # lower half has completely different depth
+
+        stack = MultiLayerStack(
+            canvas_width=w,
+            canvas_height=h,
+            layers=[
+                ParallaxLayer("bg_scene", bg_rgba, closeness=0.15, is_background=True, is_rigid=False, depth_map_01=bg_d, allow_depth_warp=True),
+                ParallaxLayer("fg_subject", fg_rgba, closeness=0.80, is_background=False, is_rigid=False, depth_map_01=wild_d, allow_depth_warp=False),
+            ],
+            source_type="live_action_depth_layers",
+        )
+
+        # 1. CPU parallax: fg_subject alone must have 0 diff between per_layer_depth=True and False
+        fg_only = MultiLayerStack(w, h, [stack.layers[1]], source_type="test")
+        v_with = render_multilayer_parallax_view(fg_only, yaw_deg=12.0, max_shift_ratio=0.02, enable_per_layer_depth=True)
+        v_without = render_multilayer_parallax_view(fg_only, yaw_deg=12.0, max_shift_ratio=0.02, enable_per_layer_depth=False)
+        self.assertEqual(int(np.max(np.abs(v_with.astype(np.int16) - v_without.astype(np.int16)))), 0)
+
+        # 2. WebGL HTML: fg_subject must NOT encode a depth texture and must serialize allow_depth_warp=false
+        import html as html_mod
+
+        html_out = html_mod.unescape(build_multilayer_webgl_html(stack, max_shift_ratio=0.008))
+        self.assertIn('"name": "fg_subject"', html_out)
+        self.assertIn('"allow_depth_warp": false', html_out)
+        self.assertIn('"depth_src": ""', html_out)
+
+        # 3. Uniform character bokeh: focused at closeness=0.80 -> BOTH face (y<80) and shoulder (y>=80) stay sharp!
+        b_stack, dof_rgb = render_layered_cinema_bokeh(stack, focus_depth=0.80, aperture=0.85, max_bokeh_radius_px=14)
+        self.assertFalse(b_stack.layers[1].allow_depth_warp)
+        # Shoulder checkerboard contrast must remain intact (not blurred even though wild_d[80:]=0.15!)
+        shoulder_std = float(np.std(dof_rgb[90:120, 55:105, 0]))
+        self.assertGreater(shoulder_std, 80.0, "Character shoulder must stay uniformly sharp at layer closeness")
+
+    def test_manifest_export_and_reload_preserve_allow_depth_warp(self) -> None:
+        from poster_engine.lab.app import PosterLabController
+
+        h, w = 160, 140
+        clean = np.full((h, w, 3), (45, 55, 75), dtype=np.uint8)
+        clean[30:130, 35:105] = (200, 160, 140)
+        raw_d = np.full((h, w), 0.2, dtype=np.float32)
+        raw_d[30:130, 35:105] = 0.8
+        subj = np.zeros((h, w), dtype=np.float32)
+        subj[30:130, 35:105] = 1.0
+
+        engine = LiveActionDepthEngine(device="cpu")
+        res = engine.process_clean_scene(
+            clean,
+            cfg=LiveActionDepthConfig.anti_tear_debug(device="cpu", inpaint_backend="opencv_fast"),
+            precomputed_raw_depth=raw_d,
+            precomputed_near_is_larger=True,
+            precomputed_subject_alpha=subj,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "bundle"
+            engine.export(out_dir, res)
+            ctrl = PosterLabController.__new__(PosterLabController)
+            ctrl._last_live_result = None
+            ctrl._last_live_asset_id = None
+            ctrl.load_cached_live_depth(str(out_dir), webgl_use_bokeh=False)
+            assert ctrl._last_live_result is not None
+            reloaded_fg = next(ly for ly in ctrl._last_live_result.sharp_stack.layers if ly.name == "fg_subject")
+            reloaded_bg = next(ly for ly in ctrl._last_live_result.sharp_stack.layers if ly.name == "bg_scene")
+            self.assertFalse(reloaded_fg.allow_depth_warp)
+            self.assertTrue(reloaded_bg.allow_depth_warp)
+
+    def test_person_completeness_guard_rescues_decapitated_body_without_pulling_bg_person(self) -> None:
+        from poster_engine.layers.subject_seg import PersonInstance, complete_subject_alpha_with_persons
+
+        h, w = 240, 240
+        img = np.full((h, w, 3), (20, 25, 45), dtype=np.uint8)
+
+        # Partially cut person (left): head y=[30:70], torso y=[70:170], x=[30:90]
+        # Global subject_alpha ONLY captured the head (35% overlap -> triggers rescue!)
+        subj = np.zeros((h, w), dtype=np.float32)
+        subj[30:72, 35:85] = 1.0  # head only
+
+        p_cut_mask = np.zeros((h, w), dtype=np.float32)
+        p_cut_mask[30:170, 30:90] = 0.92
+        p_cut = PersonInstance(
+            bbox_xyxy=(30, 30, 90, 170),
+            score=0.85,
+            mask_prob=p_cut_mask,
+        )
+
+        # Unrelated distant background person (right): overlap=0% -> MUST NOT be pulled in
+        p_bg_mask = np.zeros((h, w), dtype=np.float32)
+        p_bg_mask[50:150, 170:220] = 0.95
+        p_bg = PersonInstance(
+            bbox_xyxy=(170, 50, 220, 150),
+            score=0.90,
+            mask_prob=p_bg_mask,
+        )
+
+        # Fake zoomed local segmenter returning crisp silhouette of head + torso + extended arm
+        class _FakeLocalSeg:
+            auto_unload = True
+
+            def predict_alpha(self, crop_rgb: np.ndarray):
+                ch, cw = crop_rgb.shape[:2]
+                out = np.zeros((ch, cw), dtype=np.float32)
+                # Fill interior corresponding to the person + outstretched arm connected to head
+                out[10 : ch - 10, 5 : cw - 10] = 1.0
+                return out, {"mock": True}
+
+        completed, info = complete_subject_alpha_with_persons(
+            img,
+            subj,
+            [p_cut, p_bg],
+            segmenter=_FakeLocalSeg(),
+        )
+        self.assertEqual(info["persons_checked"], 2)
+        self.assertEqual(info["partially_cut_rescued"], 1)
+        self.assertEqual(info["local_crops_run"], 1)
+        # Head AND torso of partially cut person must now both be solid foreground!
+        self.assertGreater(float(completed[45:65, 45:75].mean()), 0.95)
+        self.assertGreater(float(completed[110:150, 45:75].mean()), 0.90)
+        # Outstretched arm (to the left of the Mask R-CNN box, x=15..28) also rescued by local crop!
+        self.assertGreater(float(completed[90:120, 12:28].mean()), 0.90)
+        # Unrelated background person must remain untouched background!
+        self.assertLess(float(completed[60:140, 175:215].max()), 0.05)
 
 
 if __name__ == "__main__":

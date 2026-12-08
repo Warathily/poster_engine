@@ -25,6 +25,7 @@ from poster_engine.layers.live_action_depth import (
     LiveActionDepthConfig,
     LiveActionDepthEngine,
     LiveActionDepthResult,
+    SceneMode,
     build_floating_title_shadow_rgba,
     colorize_depth_closeness,
     estimate_auto_focus_depth,
@@ -50,7 +51,12 @@ from poster_engine.layers.seethrough_backend import (
     load_seethrough_psd,
     run_seethrough_subprocess,
 )
-from poster_engine.layers.subject_seg import BiRefNetSubjectSegmenter
+from poster_engine.layers.subject_seg import (
+    BiRefNetSubjectSegmenter,
+    PersonInstance,
+    PersonInstanceDetector,
+    complete_subject_alpha_with_persons,
+)
 from poster_engine.layers.text_first import (
     TextSeparationResult,
     build_ocr_region_mask,
@@ -79,6 +85,8 @@ __all__ = [
     "MultiLayerStack",
     "NeuralTextStrokeMatter",
     "ParallaxLayer",
+    "PersonInstance",
+    "PersonInstanceDetector",
     "PosterBackgroundInpainter",
     "PosterCleanSceneEngine",
     "PosterMultiLayerReconstructor",
@@ -88,6 +96,7 @@ __all__ = [
     "RemovalScope",
     "RenderMode",
     "ResolvedRenderMode",
+    "SceneMode",
     "TextSeparationResult",
     "TextStrokeNet",
     "bridge_billing_block_boxes",
@@ -98,6 +107,7 @@ __all__ = [
     "build_title_removal_mask",
     "cluster_mask_regions",
     "colorize_depth_closeness",
+    "complete_subject_alpha_with_persons",
     "compute_ssim_rgb",
     "decontaminate_straight_alpha_text",
     "discover_local_seethrough_psds",

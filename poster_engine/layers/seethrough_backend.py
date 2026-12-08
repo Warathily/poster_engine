@@ -31,8 +31,9 @@ class ParallaxLayer:
     closeness: float  # float in [0.0, 1.0], 1.0 = nearest foreground, 0.0 = farthest background
     is_background: bool = False
     visible: bool = True
-    is_rigid: bool = True  # True for text & rigid cutouts; False for LDI spatial strata with local depth
+    is_rigid: bool = True  # True for text & rigid cutouts; False for spatial layers eligible for bokeh
     depth_map_01: Optional[np.ndarray] = None  # optional per-layer independent float32 depth in [0, 1]
+    allow_depth_warp: bool = True  # False locks intra-layer shape (no per-pixel stretching) while keeping bokeh
     metadata: dict[str, Any] = field(default_factory=dict)
 
 

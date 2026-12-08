@@ -1,59 +1,50 @@
-# 轨道 1：真人影视剧连续景深与电影级光学散景引擎 (`LiveActionDepthEngine`)
+# 轨道 1：真人影视剧防撕裂景深分层与可控虚化引擎 (`LiveActionDepthEngine` v1.1.0)
 
 更新日期：2026-12-08。
 
-## 适用域与架构定位
+## 核心设计原则（人物防撕裂优先）
 
-本模块是「双轨景深架构」中的 **轨道 1（真人影视剧专属）**，严格消费 `PosterCleanSceneEngine` 产出的无字底图 (`clean_scene.png`) 与 `MovieTitleEngine` 产出的主副标题透明层 (`title_rgba.png` / `subtitle_rgba.png`)，专为真实摄影透视、自然光影、多层次实景与群像真人影视海报设计（动画/番剧将由独立轨道 2 实现，避免跨城互相妥协）。
+本模块严格消费 `PosterCleanSceneEngine` 产出的无字底图 (`clean_scene.png`) 与 `MovieTitleEngine` 产出的独立主副标题透明层 (`title_rgba.png` / `subtitle_rgba.png`)，遵循 **「完整主体层 → 关闭人物内部变形 → 小幅视差 → 遮挡补全 → 轻度统一虚化 →（后续）演员实例分层」** 的工程顺序：
 
-核心能力：
-1. **无字场景连续深度估计 + 感知对数归一化**：
-   - 在无字底图上运行 `DA3-Small`（或 `DA2-Small`），彻底杜绝文字凸起或边缘鬼影。
-   - 针对正距离深度模型采用感知对数映射 `-log(d)` + 内缩 4% 防物理海报扫描边分位裁剪，防止极近地面/黑边挤压主体与中远景的深度动态范围。
-2. **BiRefNet 主体边缘吸附与深度融合 (`fuse_depth_with_subject`)**：
-   - `BiRefNet_lite` 提取高精人物/主体轮廓（带退化守卫），结合 RGB 引导滤波消除人物肩部/发丝处的深度溢出光环（Depth Halo），收敛主体内部暗部空洞并适度拉开主背景纵深差。
-3. **主体感知 LDI 连续分层 + 修正 mod-8 的窄带补全**：
-   - 完整保留连贯主角层不腰斩，深层群像/风景自动切分 2–4 个连续景深层，仅对被前景遮挡的局部窄带（`~2.15 × max_shift_px`）执行原生修正 mod-8 的 `Big-LaMa` 补全。
-   - 每层携带独立外推 16-bit 局部深度图，支持 WebGL **Premultiplied Alpha + DepthFlow 两阶段光线步进**；顶层叠回 `is_rigid=True` 的主副标题与可选悬浮微投影（`title_drop_shadow`）。
-4. **零前景漏色线性光空间分层散景 Bokeh (`render_layered_cinema_bokeh`)**：
-   - 在线性光空间（Linear RGB）按物理弥散圆 `CoC(z)` 配合圆形（`disc`）或六边形（`hexagon`）光圈核及高光增强，对已补全遮挡带的各场景层**分别散景虚化后再从远到近 Premultiplied 合成**——彻底消除前景渗色，且悬浮主副标题保持 100% 锐利。
-   - 支持在 Poster Lab 中拖动光圈/焦平面滑块 **<1 秒实时拉焦重渲染**（无需重载任何 GPU 模型），并可直接驱动 2.5D WebGL 立体散景视差卡片。
+1. **绝不按深度阈值切开人物 (`scene_mode = "character"`) + 半截人物实例完整性保护**：
+   - 有有效 `BiRefNet_lite` 主体遮罩：将整个主体组锁定为完整一层 `fg_subject` + `bg_scene`（`subject_locked_2plane`），即使群像内部深度跨度大也绝不回退到 `multi_otsu_ldi` 把同一个人切碎。
+   - **半截人物防身首分离保护 (`enable_person_completeness_guard=True`)**：针对暗色盔甲/服装或边缘群像角色容易被全局 `BiRefNet_lite` 只抠出人头、把身体和手臂留在背景层的问题，按单模型顺序先运行 `PersonInstanceDetector`（`maskrcnn_resnet50_fpn_v2`，约 642 MiB 显存，检完立即卸载），再对部分被切开的人物实例（`0.12 <= 遮罩重叠度 < 0.88`）执行**向外侧背景大扩边、向内侧人群收边**的单人局部放大 `BiRefNet_lite` 精抠与边缘羽化融合，确保每个人物的头、躯干、手臂与装备完整归属同一前景层。
+   - 主体遮罩无效：安全降级为单平面 `scene_plane`（`safe_single_plane`）。
+   - 仅在明确指定风景/建筑模式（`scene_mode = "scenic"`）时，才启用连续 `multi_otsu_ldi` 多层拆解。
+2. **独立 `ParallaxLayer.allow_depth_warp` 字段（锁形不锁虚化）**：
+   - 人物层设为 `is_rigid=False, allow_depth_warp=False`：整个人按 `closeness` 整体平移，脸、肩膀与手臂完全无逐像素拉伸变形；同时保留参与分层虚化的能力。
+   - 标题与副标题保持 `is_rigid=True, allow_depth_warp=False`，始终独立锐利。
+   - `allow_depth_warp` 已完整同步贯穿 CPU 渲染、WebGL 深度纹理编码、分层虚化图层复制、`depth_scene_manifest.json` 导出与 `load_cached_live_depth()` 缓存重载。
+3. **人物恒定深度统一虚化 + 诚实艺术参数**：
+   - 当 `not layer.allow_depth_warp` 时，虚化模块自动使用整层恒定深度 `layer.closeness`，杜绝“脸清晰、肩膀突然糊”的内部虚化断层。
+   - 移除界面与标注中的虚构物理光圈（如 `f/1.8`），统一明确为艺术虚化强度参数（`0.0–1.0`）。
+4. **防撕裂调试基线与性能约束**：
+   - 内置 `LiveActionDepthConfig.anti_tear_debug()`：`da3_small` (`504`)、`scene_mode="character"`、`num_spatial_layers=2`、`max_shift_ratio=0.008`、`enable_optical_bokeh=False`、`enable_title_drop_shadow=False`、`generate_rack_focus_panel=False`、`auto_unload=True`。
+   - 局部遮挡窄带补全采用 `alpha > 0.05` + `11×11` 外扩严格隔离前景发丝与边缘半透明像素，避免背景外推/LaMa 出现重复轮廓。
+   - 交互预览统一限制在长边 `960 px` 以内，批量模式默认不额外计算第二焦点完整散景图。
 
 ## 快速使用
 
-### 1. CLI
-
 ```powershell
-# 自动检索已有 all_text 无字底图与关联标题层并生成完整景深+散景资产包
-F:\CondaEnvs\poster_engine_venv\Scripts\python.exe scripts/run_live_action_depth.py --input 02_lotr_fellowship
+# 防撕裂保守人物调试配置（推荐先用此基线核查人物完整度）
+F:\CondaEnvs\poster_engine_venv\Scripts\python.exe scripts/run_live_action_depth.py --input 07_avengers_endgame --preset anti_tear_debug
 
-# 指定六边形光圈与强浅景深
-F:\CondaEnvs\poster_engine_venv\Scripts\python.exe scripts/run_live_action_depth.py --input 07_avengers_endgame --bokeh-shape hexagon --aperture 0.65
+# 人物模式 + 轻度分层虚化
+F:\CondaEnvs\poster_engine_venv\Scripts\python.exe scripts/run_live_action_depth.py --input 06_dune --scene-mode character --max-shift-ratio 0.010 --aperture 0.45
+
+# 明确风景/建筑海报：开启连续 multi-Otsu 分层
+F:\CondaEnvs\poster_engine_venv\Scripts\python.exe scripts/run_live_action_depth.py --input 21_grand_budapest --scene-mode scenic --layers 3
 ```
 
-### 2. Poster Lab 交互界面
+## 实测防撕裂验收结果（2026-12-08，RTX 3060 6 GB）
 
-启动 `scripts/launch_lab.py`，切换到 **`5.8 真人影视景深与散景（轨道 1）`** 页签：
-- 自动衔接 5.5 页签刚生成的无字底图或磁盘缓存；
-- 顶部提供 **2.5D 立体景深 + 光学散景 WebGL 实时交互**，下方查看 `dof_bokeh.png`、拉焦三联对比图、左右 10° 立体视差图、精修深度图与多层 RGBA 画廊，并支持一键下载完整 ZIP。
+- **单元测试**：`python -m unittest discover -s tests -v` — **39/39 全部通过**（含 10 项轨道 1 专项测试，覆盖高跨度主体不切分、`safe_single_plane` 降级、CPU/WebGL 零内部变形、恒定人物深度统一虚化、导出重载 `allow_depth_warp` 保持，以及半截人物躯干/手臂完整性补全且不误拉背景人物）。
+- **5 张海报 GPU 防撕裂基线验证**（`scripts/verify_live_action_depth.py`，峰值显存全程 `1602.6 MiB`）：
 
-### 3. 输出资产包（默认 `outputs/live_action_depth/<stem>/`）
-
-- `refined_depth_16bit.png` / `depth_vis.png` / `subject_alpha.png`
-- `dof_bokeh.png` / `rack_focus_panel.png` / `parallax_grid.png`
-- `layers/00_*.png` + `layers/*_depth16.png`（全锐利多层 RGBA + 每层独立 16-bit 深度）
-- `bokeh_layers/00_*.png`（分层散景 RGBA，可直接用于 WebGL 立体散景卡片）
-- `depth_scene_manifest.json`
-
-## 实测验收摘要（2026-12-08，RTX 3060 6 GB）
-
-- **单元测试**：`python -m unittest discover -s tests -v` — **35 项全部通过（含 6 项轨道 1 专项单测，验证零前景漏色与双向归一化）**。
-- **5 张真人影视海报 GPU 实测**（`scripts/verify_live_action_depth.py`，峰值显存全程严格控制在 **`1602.6 MiB`**）：
-
-| 海报 | 分层策略 | 场景层 + 文字/阴影层 | 自动对焦 `z` | 耗时 / 显存 | 视觉复核要点 |
-| --- | --- | :---: | ---: | ---: | --- |
-| `02_lotr_fellowship` | `cohesive_hero_3plane` | `3 + 3` | `0.36` | `23.2 s` / `1603 MiB` | 雕像/小船锐利，前后景柔和散景，左右 10° 立体视差无撕裂 |
-| `04_dark` | `multi_otsu_ldi` | `3 + 2` | `0.46` | `78.9 s` / `1603 MiB` | 洞口黄雨衣主角绝对锐利，前景树根与远景树林自然拉焦虚化，`DARK` 锐利悬浮 |
-| `06_dune` | `cohesive_hero_3plane` | `3 + 2` | `0.44` | `23.1 s` / `1603 MiB` | 主角群像清晰立体，前景沙丘/拉焦虚化零漏色，`DUNE` 带柔和悬浮投影 |
-| `07_avengers_endgame` | `multi_otsu_ldi` | `4 + 3` | `0.49` | `33.5 s` / `1603 MiB` | 4 层英雄金字塔立体视差极强，远景灭霸与星空柔和散景，`AVENGERS ENDGAME` 锐利悬浮 |
-| `21_grand_budapest` | `cohesive_hero_3plane` | `3 + 2` | `0.37` | `14.6 s` / `1603 MiB` | 粉色大饭店清晰突出，前景石墙与远景雪山可双向电影拉焦，拱形金字锐利悬浮 |
+| 海报 | 模式 / 策略 | 场景层 + 文字层 | 半截人物补全 | 人物内部变形差 (`warp_diff`) | 揭示背景边界梯度比 (`bg_grad`) | 耗时 | 视觉复核要点 |
+| --- | --- | :---: | :---: | ---: | ---: | ---: | --- |
+| `02_lotr_fellowship` | `character` / `subject_locked_2plane` | `2 + 2` | `0/0` | `0` | `0.443` | `13.9 s` | 完整主体单层平移，无跨层撕裂 |
+| `04_dark` | `character` / `subject_locked_2plane` | `2 + 1` | `0/1` | `0` | `0.463` | `27.5 s` | 人物轮廓完整，无内部拉伸 |
+| `06_dune` | `character` / `subject_locked_2plane` | `2 + 1` | `0/14` | `0` | `0.267` | `11.7 s` | 群像整层锁定平移；14 人零误触发；发丝外沿零残留 |
+| `07_avengers_endgame` | `character` / `subject_locked_2plane` | `2 + 2` | `3/14` | `0` | `0.318` | `13.9 s` | 战争机器头/胸甲/肩炮/五指红光手臂、蚁人、鹰眼全部完整归属前景层，彻底消除头身分离 |
+| `21_grand_budapest` | `scenic` / `multi_otsu_ldi` | `3 + 1` | `0/0` | `0` | — | `11.7 s` | 风景建筑模式保留 3 层连续景深 |

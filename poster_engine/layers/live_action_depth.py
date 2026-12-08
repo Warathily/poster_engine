@@ -69,41 +69,49 @@ from poster_engine.layers.ldi_reconstructor import (
 )
 from poster_engine.layers.reconstructor import _validate_birefnet_mask
 from poster_engine.layers.seethrough_backend import MultiLayerStack, ParallaxLayer
-from poster_engine.layers.subject_seg import BiRefNetSubjectSegmenter
+from poster_engine.layers.subject_seg import (
+    BiRefNetSubjectSegmenter,
+    PersonInstanceDetector,
+    complete_subject_alpha_with_persons,
+)
 from poster_engine.layers.text_matting import _guided_filter_1ch
 
 DepthModelChoice = Literal["da3_small", "da2_small"]
 BokehShape = Literal["disc", "hexagon"]
+SceneMode = Literal["character", "scenic"]
 
 
 @dataclass
 class LiveActionDepthConfig:
     """Configuration for Track 1: Live-Action Cinema Depth & Optical Bokeh."""
 
+    scene_mode: SceneMode = "character"  # "character" locks intact subject layer; "scenic" uses multi-Otsu strata
     depth_model: DepthModelChoice = "da3_small"
     device: str = "auto"
     da3_process_res: int = 504
 
     # Subject-guided depth refinement
     enable_subject_guidance: bool = True
+    enable_person_completeness_guard: bool = True  # rescues partially-cut heads/torsos/arms via Mask R-CNN + zoomed BiRefNet
     subject_depth_coherence: float = 0.42
     subject_depth_separation: float = 0.08
 
     # LDI continuous stratification & narrow-band disocclusion inpainting
-    num_spatial_layers: int = 0  # 0 = auto (2-4), 1..4 = manual override
-    max_shift_ratio: float = 0.025
+    num_spatial_layers: int = 2  # used in scenic mode (0 = auto 2-4, 1..4 = manual); character mode uses 2 or safe 1
+    max_shift_ratio: float = 0.012
     inpaint_backend: InpaintBackend = "lama"
     max_lama_side: int = 1280
 
-    # Cinema optical Depth-of-Field / Bokeh
+    # Optical blur / Bokeh (artistic control parameter, not a physical lens f-stop)
     enable_optical_bokeh: bool = True
-    aperture: float = 0.55  # 0.0 = all-in-focus, 0.55 = f/1.8 cinema, 1.0 = f/1.2 strong
+    aperture: float = 0.55  # artistic blur intensity: 0.0 = sharp, 0.55 = moderate, 1.0 = strong
     focus_depth: Optional[float] = None  # None = auto-focus on hero/foreground
     dof_deadzone: float = 0.065  # sharp tolerance around focal plane
     max_bokeh_radius_px: int = 22
     bokeh_highlight_boost: float = 0.35
     bokeh_shape: BokehShape = "disc"
     bokeh_bins: int = 7
+    generate_rack_focus_panel: bool = False  # off by default in batch mode to save CPU/RAM/time
 
     # Floating rigid typography & subtle depth shadow
     enable_title_drop_shadow: bool = True
@@ -114,7 +122,27 @@ class LiveActionDepthConfig:
     # Preview rendering
     preview_yaw_deg: float = 10.0
     preview_pitch_deg: float = 0.0
+    preview_max_dim: int = 960
     auto_unload: bool = True
+
+    @classmethod
+    def anti_tear_debug(cls, **overrides: Any) -> "LiveActionDepthConfig":
+        """Conservative anti-tear debug baseline (small shift, intact locked subject, no bokeh/shadow)."""
+        base = dict(
+            scene_mode="character",
+            depth_model="da3_small",
+            device="cuda",
+            da3_process_res=504,
+            enable_subject_guidance=True,
+            num_spatial_layers=2,
+            max_shift_ratio=0.008,
+            enable_optical_bokeh=False,
+            enable_title_drop_shadow=False,
+            generate_rack_focus_panel=False,
+            auto_unload=True,
+        )
+        base.update(overrides)
+        return cls(**base)
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -466,9 +494,15 @@ def render_layered_cinema_bokeh(
             # Keep title, subtitle, and title drop shadow 100% razor-sharp!
             out_rgba = layer.rgba.copy()
         else:
+            # Shape-locked character layers (`allow_depth_warp=False`) use a constant plane depth
+            # so a person's face and shoulders blur uniformly without internal DoF seams.
+            dof_depth = layer.depth_map_01
+            if not layer.allow_depth_warp:
+                dof_depth = np.full((h, w), float(layer.closeness), dtype=np.float32)
+
             out_rgba = _bokeh_blur_single_layer(
                 layer.rgba,
-                layer.depth_map_01,
+                dof_depth,
                 focus_depth=focus_depth,
                 aperture=aperture,
                 dof_deadzone=dof_deadzone,
@@ -487,6 +521,7 @@ def render_layered_cinema_bokeh(
                 is_background=layer.is_background,
                 is_rigid=layer.is_rigid,
                 depth_map_01=layer.depth_map_01,
+                allow_depth_warp=layer.allow_depth_warp,
                 metadata={**layer.metadata, "bokeh_applied": not layer.is_rigid},
             )
         )
@@ -728,72 +763,48 @@ class LiveActionDepthEngine:
         subject_alpha: Optional[np.ndarray],
         cfg: LiveActionDepthConfig,
     ) -> tuple[list[np.ndarray], list[str], dict[str, Any]]:
-        """Build 1..4 monotonically nested RGB-guided cumulative layer alphas (far -> near).
+        """Build spatial layer alphas without ever slicing characters across depth thresholds.
 
-        Preserves cohesive foreground heroes intact while stratifying multi-plane cinema
-        scenery & deep ensembles smoothly.
+        - `scene_mode == "character"` (default when `enable_subject_guidance=True`):
+          - Valid `subject_alpha` -> locks the entire subject group into one intact `fg_subject`
+            layer over `bg_scene` (`subject_locked_2plane`), preventing any cross-layer character tearing.
+          - Invalid/missing `subject_alpha` -> degrades safely to `safe_single_plane` (`scene_plane`).
+        - `scene_mode == "scenic"` (explicit landscape/architecture mode, or `enable_subject_guidance=False`):
+          - Uses continuous multi-Otsu LDI stratification (1-4 strata) with RGB-guided edges.
         """
         h, w = clean_scene_rgb.shape[:2]
         d = refined_closeness
+
+        if cfg.scene_mode == "character" and cfg.enable_subject_guidance:
+            if subject_alpha is None:
+                return (
+                    [np.ones((h, w), dtype=np.float32)],
+                    ["scene_plane"],
+                    {
+                        "strategy": "safe_single_plane",
+                        "spatial_layer_count": 1,
+                        "reason": "invalid_or_missing_subject_alpha",
+                    },
+                )
+            return (
+                [
+                    np.ones((h, w), dtype=np.float32),
+                    np.clip(subject_alpha, 0.0, 1.0).astype(np.float32),
+                ],
+                ["bg_scene", "fg_subject"],
+                {
+                    "strategy": "subject_locked_2plane",
+                    "spatial_layer_count": 2,
+                    "subject_coverage": round(float(np.mean(subject_alpha > 0.45)), 4),
+                },
+            )
+
+        # Explicit scenic / architectural mode: continuous multi-Otsu LDI stratification
         gray = cv2.cvtColor(clean_scene_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
         g_rad = max(6, min(18, int(round(min(h, w) * 0.01))))
         k_m = max(5, int(round(min(h, w) * 0.006)) | 1)
         kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_m, k_m))
 
-        # Check if we have a cohesive single/group hero that should stay intact as the top spatial layer
-        use_cohesive_subject = False
-        if subject_alpha is not None and cfg.num_spatial_layers in (0, 2, 3):
-            fg = subject_alpha >= 0.50
-            cov = float(np.mean(fg))
-            if 0.05 <= cov <= 0.65:
-                fg_vals = d[fg]
-                fg_span = float(np.percentile(fg_vals, 90.0) - np.percentile(fg_vals, 10.0))
-                if fg_span <= 0.36:
-                    use_cohesive_subject = True
-
-        if use_cohesive_subject and subject_alpha is not None:
-            s_alpha = np.clip(subject_alpha, 0.0, 1.0).astype(np.float32)
-            bg_region = s_alpha < 0.25
-            bg_vals = d[bg_region] if np.count_nonzero(bg_region) >= 64 else d.ravel()
-            bg_span = float(np.percentile(bg_vals, 92.0) - np.percentile(bg_vals, 8.0))
-            bg_std = float(np.std(bg_vals))
-
-            want_mid = (cfg.num_spatial_layers == 3) or (
-                cfg.num_spatial_layers == 0 and bg_span >= 0.44 and bg_std >= 0.14
-            )
-            if want_mid:
-                t_mid = float(np.percentile(bg_vals, 58.0))
-                raw_mid = np.clip((d - (t_mid - 0.04)) / 0.08, 0.0, 1.0)
-                bin_mid = (raw_mid > 0.5).astype(np.uint8) * 255
-                bin_mid = cv2.morphologyEx(bin_mid, cv2.MORPH_CLOSE, kern)
-                bin_mid = cv2.morphologyEx(bin_mid, cv2.MORPH_OPEN, kern)
-                a_mid = _guided_filter_1ch(gray, bin_mid.astype(np.float32) / 255.0, radius=g_rad, eps=1.2e-3)
-                a_mid = np.clip((a_mid - 0.14) / 0.72, 0.0, 1.0).astype(np.float32)
-                # Ensure mid layer smoothly encloses fg_subject so no cracks appear behind the hero
-                a_mid = np.maximum(a_mid, s_alpha)
-                mid_only_cov = float(np.mean((a_mid > 0.45) & (s_alpha <= 0.45)))
-                if mid_only_cov >= 0.05:
-                    return (
-                        [np.ones((h, w), dtype=np.float32), a_mid, s_alpha],
-                        ["bg_far", "mid_scene", "fg_subject"],
-                        {
-                            "strategy": "cohesive_hero_3plane",
-                            "spatial_layer_count": 3,
-                            "mid_threshold": round(t_mid, 4),
-                            "mid_only_coverage": round(mid_only_cov, 4),
-                        },
-                    )
-
-            return (
-                [np.ones((h, w), dtype=np.float32), s_alpha],
-                ["bg_scene", "fg_subject"],
-                {
-                    "strategy": "cohesive_hero_2plane",
-                    "spatial_layer_count": 2,
-                },
-            )
-
-        # General multi-plane / deep ensemble LDI stratification (multi-Otsu + RGB guided edges)
         req_k = None if int(cfg.num_spatial_layers) <= 0 else int(cfg.num_spatial_layers)
         cuts, strata_meta = _choose_adaptive_depth_strata(
             clean_scene_rgb,
@@ -810,7 +821,6 @@ class LiveActionDepthEngine:
             bin_m = cv2.morphologyEx(bin_m, cv2.MORPH_OPEN, kern)
             guided = _guided_filter_1ch(gray, bin_m.astype(np.float32) / 255.0, radius=g_rad, eps=1.2e-3)
             a_soft = np.clip((guided - 0.14) / 0.72, 0.0, 1.0).astype(np.float32)
-            # Snap outermost non-bg stratum subtly to BiRefNet silhouette when available
             if idx == 0 and subject_alpha is not None:
                 a_soft = np.maximum(a_soft, np.clip(subject_alpha * 0.95, 0.0, 1.0))
             cum_alphas.append(a_soft)
@@ -871,7 +881,7 @@ class LiveActionDepthEngine:
 
         norm_closeness = normalize_raw_depth(raw_depth, near_is_larger=near_is_larger)
 
-        # 2. Subject Segmentation on clean_scene_rgb (BiRefNet_lite + degeneracy validator)
+        # 2. Subject Segmentation on clean_scene_rgb (Mask R-CNN person completeness guard + BiRefNet_lite)
         t_s = time.perf_counter()
         subject_alpha: Optional[np.ndarray] = None
         subject_meta: dict[str, Any] = {"enabled": cfg.enable_subject_guidance}
@@ -881,13 +891,42 @@ class LiveActionDepthEngine:
             subject_alpha = cand_s if ok else None
             subject_meta = {"backend": "precomputed", "valid": ok, "reject_reason": reason}
         elif cfg.enable_subject_guidance:
-            seg = BiRefNetSubjectSegmenter(device=cfg.device, input_size=1024, auto_unload=True)
+            # Run lightweight Mask R-CNN v2 FIRST (~635 MiB) and unload before loading BiRefNet_lite ONCE
+            person_instances = []
+            person_det_meta: dict[str, Any] = {"skipped": True}
+            if cfg.scene_mode == "character" and cfg.enable_person_completeness_guard:
+                pdet = PersonInstanceDetector(device=cfg.device, max_side=1024, auto_unload=True)
+                try:
+                    person_instances, person_det_meta = pdet.detect_persons(clean_scene_rgb)
+                    peak_vram_all = max(peak_vram_all, float(person_det_meta.get("peak_vram_mb", 0.0)))
+                finally:
+                    pdet.unload()
+
+            seg = BiRefNetSubjectSegmenter(device=cfg.device, input_size=1024, auto_unload=False)
             try:
                 cand_s, s_meta = seg.predict_alpha(clean_scene_rgb, depth_closeness=norm_closeness)
                 peak_vram_all = max(peak_vram_all, float(s_meta.get("peak_vram_mb", 0.0)))
                 ok, reason = _validate_birefnet_mask(cand_s)
+                rescue_meta: dict[str, Any] = {"skipped": True}
+                if ok and person_instances:
+                    cand_s, rescue_meta = complete_subject_alpha_with_persons(
+                        clean_scene_rgb,
+                        cand_s,
+                        person_instances,
+                        segmenter=seg,
+                    )
+                    # Re-validate after rescue to guarantee we didn't turn into a whole-canvas grab
+                    ok_post, reason_post = _validate_birefnet_mask(cand_s)
+                    if not ok_post:
+                        ok, reason = ok_post, f"post_rescue_{reason_post}"
                 subject_alpha = cand_s if ok else None
-                subject_meta = {**s_meta, "valid": ok, "reject_reason": reason}
+                subject_meta = {
+                    **s_meta,
+                    "valid": ok,
+                    "reject_reason": reason,
+                    "person_detector": person_det_meta,
+                    "person_completeness_rescue": rescue_meta,
+                }
             finally:
                 seg.unload()
         subject_ms = (time.perf_counter() - t_s) * 1000.0
@@ -926,12 +965,14 @@ class LiveActionDepthEngine:
                 a_next = cum_alphas[k + 1] if (k + 1) < num_spatial else None
                 vis_mask = (a_self > 0.45) & (a_next <= 0.45 if a_next is not None else True)
 
-                if a_next is not None and np.any(a_next > 0.15):
-                    occ_bin = (a_next > 0.15).astype(np.uint8)
+                if a_next is not None and np.any(a_next > 0.05):
+                    # Include faint hair/edge semi-transparent fringe (>0.05) + 5px outward margin
+                    # so ZERO foreground hair/clothing pixels leak into background extrapolation/LaMa!
+                    occ_bin = (a_next > 0.05).astype(np.uint8)
                     occ_dil = cv2.dilate(
-                        occ_bin, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+                        occ_bin, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
                     ).astype(bool)
-                    vis_strict = (a_self > 0.02) & (a_next <= 0.02)
+                    vis_strict = (a_self > 0.02) & (~occ_dil)
                     layer_rgb, inp_info = _narrow_band_disocclusion_inpaint(
                         clean_scene_rgb,
                         visible_mask=vis_strict,
@@ -972,6 +1013,8 @@ class LiveActionDepthEngine:
 
                 a_u8 = np.clip(np.rint(a_self * 255.0), 0, 255).astype(np.uint8)
                 layer_rgba = np.concatenate([layer_rgb, a_u8[:, :, None]], axis=-1)
+                # Lock character shape (no intra-layer pixel depth stretching) while keeping bokeh eligibility
+                allow_warp = layer_names[k] != "fg_subject"
                 layers.append(
                     ParallaxLayer(
                         name=layer_names[k],
@@ -980,11 +1023,13 @@ class LiveActionDepthEngine:
                         is_background=is_bg,
                         is_rigid=False,
                         depth_map_01=layer_d,
+                        allow_depth_warp=allow_warp,
                         metadata={
                             "stratum_index": k,
                             "visible_coverage": round(float(np.mean(vis_mask)), 5),
                             "alpha_coverage": round(float(np.mean(a_self > 0.45)), 5),
                             "depth_range": [round(z_lo, 4), round(z_hi, 4)],
+                            "allow_depth_warp": allow_warp,
                             "inpaint": inp_info,
                         },
                     )
@@ -1014,6 +1059,7 @@ class LiveActionDepthEngine:
                         is_background=False,
                         is_rigid=True,
                         depth_map_01=None,
+                        allow_depth_warp=False,
                         metadata={"opacity": cfg.title_shadow_opacity, "blur_px": cfg.title_shadow_blur_px},
                     )
                 )
@@ -1027,6 +1073,7 @@ class LiveActionDepthEngine:
                     is_background=False,
                     is_rigid=True,
                     depth_map_01=None,
+                    allow_depth_warp=False,
                     metadata={"role": "subtitle"},
                 )
             )
@@ -1039,6 +1086,7 @@ class LiveActionDepthEngine:
                     is_background=False,
                     is_rigid=True,
                     depth_map_01=None,
+                    allow_depth_warp=False,
                     metadata={"role": "title"},
                 )
             )
@@ -1069,6 +1117,8 @@ class LiveActionDepthEngine:
         else:
             focus_z, focus_mode = estimate_auto_focus_depth(refined_closeness, subject_alpha)
 
+        alt_bokeh_rgb: Optional[np.ndarray] = None
+        alt_focus_z = focus_z
         if cfg.enable_optical_bokeh and cfg.aperture > 1e-3:
             bokeh_stack, dof_bokeh_rgb = render_layered_cinema_bokeh(
                 sharp_stack,
@@ -1080,56 +1130,59 @@ class LiveActionDepthEngine:
                 bokeh_shape=cfg.bokeh_shape,
                 bokeh_bins=cfg.bokeh_bins,
             )
-            # Also render an alternate deep-background focus view for visual rack-focus comparison
-            alt_focus_z = 0.14 if focus_z >= 0.45 else 0.80
-            _, alt_bokeh_rgb = render_layered_cinema_bokeh(
-                sharp_stack,
-                focus_depth=alt_focus_z,
-                aperture=cfg.aperture,
-                dof_deadzone=cfg.dof_deadzone,
-                max_bokeh_radius_px=cfg.max_bokeh_radius_px,
-                highlight_boost=cfg.bokeh_highlight_boost,
-                bokeh_shape=cfg.bokeh_shape,
-                bokeh_bins=cfg.bokeh_bins,
-            )
+            if cfg.generate_rack_focus_panel:
+                alt_focus_z = 0.14 if focus_z >= 0.45 else 0.80
+                _, alt_bokeh_rgb = render_layered_cinema_bokeh(
+                    sharp_stack,
+                    focus_depth=alt_focus_z,
+                    aperture=cfg.aperture,
+                    dof_deadzone=cfg.dof_deadzone,
+                    max_bokeh_radius_px=cfg.max_bokeh_radius_px,
+                    highlight_boost=cfg.bokeh_highlight_boost,
+                    bokeh_shape=cfg.bokeh_shape,
+                    bokeh_bins=cfg.bokeh_bins,
+                )
         else:
             bokeh_stack = sharp_stack
             dof_bokeh_rgb = sharp_stack.composite_rgb()
-            alt_focus_z = focus_z
-            alt_bokeh_rgb = dof_bokeh_rgb.copy()
         bokeh_ms = (time.perf_counter() - t_b) * 1000.0
 
-        # 7. Build Visual Diagnostic Panels (Rack-Focus 3-Panel + 3-Angle Stereo Parallax Grid)
+        # 7. Build Visual Diagnostic Panels (preview scaled to <= preview_max_dim for speed & low RAM)
         sharp_comp = sharp_stack.composite_rgb()
-        scale_p = min(1.0, 960.0 / float(max(h, w)))
+        p_max = max(256, int(cfg.preview_max_dim))
+        scale_p = min(1.0, float(p_max) / float(max(h, w)))
         pw, ph = max(64, int(round(w * scale_p))), max(64, int(round(h * scale_p)))
         sep = np.full((ph, 4, 3), 24, dtype=np.uint8)
 
         def _rs(im: np.ndarray) -> np.ndarray:
             return cv2.resize(im, (pw, ph), interpolation=cv2.INTER_AREA) if scale_p < 1.0 else im
 
-        rack_panel = np.concatenate(
-            [
-                _label_strip(_rs(sharp_comp), "1. Sharp Stack (All-in-Focus)"),
-                sep,
-                _label_strip(_rs(dof_bokeh_rgb), f"2. Cinema Bokeh (Focus z={focus_z:.2f}, f/{max(1.2, 2.8 - cfg.aperture * 1.6):.1f})"),
-                sep,
-                _label_strip(_rs(alt_bokeh_rgb), f"3. Rack Focus (Alt z={alt_focus_z:.2f})"),
-            ],
-            axis=1,
+        cur_lbl = (
+            f"2. Layered Blur (Focus z={focus_z:.2f}, Blur={cfg.aperture:.2f})"
+            if (cfg.enable_optical_bokeh and cfg.aperture > 1e-3)
+            else "2. Sharp Output (Blur Off)"
         )
+        panels = [
+            _label_strip(_rs(sharp_comp), "1. Sharp Stack (All-in-Focus)"),
+            sep,
+            _label_strip(_rs(dof_bokeh_rgb), cur_lbl),
+        ]
+        if alt_bokeh_rgb is not None:
+            panels.extend([sep, _label_strip(_rs(alt_bokeh_rgb), f"3. Alt Focus (z={alt_focus_z:.2f})")])
+        rack_panel = np.concatenate(panels, axis=1)
 
-        # Render 3-angle stereo parallax grid using bokeh_stack (shows combined 2.5D + Bokeh!)
+        # Render 3-angle stereo parallax grid using target_stack
         from poster_engine.lab.multilayer_webgl import render_multilayer_parallax_view
 
         target_stack = bokeh_stack if cfg.enable_optical_bokeh else sharp_stack
+        grid_dim = min(p_max, 840)
         p_left = render_multilayer_parallax_view(
             target_stack,
             yaw_deg=-abs(cfg.preview_yaw_deg),
             pitch_deg=cfg.preview_pitch_deg,
             max_shift_ratio=cfg.max_shift_ratio,
             focus_depth=focus_z,
-            preview_max_dim=840,
+            preview_max_dim=grid_dim,
         )
         p_center = render_multilayer_parallax_view(
             target_stack,
@@ -1137,7 +1190,7 @@ class LiveActionDepthEngine:
             pitch_deg=0.0,
             max_shift_ratio=cfg.max_shift_ratio,
             focus_depth=focus_z,
-            preview_max_dim=840,
+            preview_max_dim=grid_dim,
         )
         p_right = render_multilayer_parallax_view(
             target_stack,
@@ -1145,7 +1198,7 @@ class LiveActionDepthEngine:
             pitch_deg=cfg.preview_pitch_deg,
             max_shift_ratio=cfg.max_shift_ratio,
             focus_depth=focus_z,
-            preview_max_dim=840,
+            preview_max_dim=grid_dim,
         )
         gh = p_center.shape[0]
         gsep = np.full((gh, 4, 3), 24, dtype=np.uint8)
@@ -1164,14 +1217,17 @@ class LiveActionDepthEngine:
         metrics = {
             "width": w,
             "height": h,
+            "scene_mode": cfg.scene_mode,
             "depth_model": cfg.depth_model,
             "spatial_layer_count": num_spatial,
             "total_layer_count": len(layers),
             "strategy": strata_meta.get("strategy", "multi_otsu_ldi"),
             "subject_valid": subject_alpha is not None,
+            "max_shift_ratio": float(cfg.max_shift_ratio),
             "focus_depth_used": round(focus_z, 4),
             "focus_mode": focus_mode,
             "aperture": round(float(cfg.aperture), 3),
+            "bokeh_enabled": bool(cfg.enable_optical_bokeh and cfg.aperture > 1e-3),
             "bokeh_shape": cfg.bokeh_shape,
             "has_title_layer": has_title,
             "has_subtitle_layer": has_subtitle,
@@ -1185,7 +1241,7 @@ class LiveActionDepthEngine:
         report = {
             "engine": "LiveActionDepthEngine",
             "track": "live_action_cinema",
-            "version": "1.0.0",
+            "version": "1.1.0",
             "config": cfg.to_dict(),
             "metrics": metrics,
             "depth_meta": depth_meta,
@@ -1200,6 +1256,7 @@ class LiveActionDepthEngine:
                     "closeness": ly.closeness,
                     "is_background": ly.is_background,
                     "is_rigid": ly.is_rigid,
+                    "allow_depth_warp": ly.allow_depth_warp,
                     "has_depth_map": ly.depth_map_01 is not None,
                     "active_ratio": round(float(np.mean(ly.rgba[:, :, 3] > 12)), 5),
                 }
@@ -1310,6 +1367,7 @@ class LiveActionDepthEngine:
                 "closeness": ly.closeness,
                 "is_background": ly.is_background,
                 "is_rigid": ly.is_rigid,
+                "allow_depth_warp": ly.allow_depth_warp,
             })
 
         bokeh_layer_entries = []
@@ -1321,7 +1379,9 @@ class LiveActionDepthEngine:
                 "name": ly.name,
                 "rgba_file": rgba_rel,
                 "closeness": ly.closeness,
+                "is_background": ly.is_background,
                 "is_rigid": ly.is_rigid,
+                "allow_depth_warp": ly.allow_depth_warp,
             })
 
         manifest_path = out_dir / "depth_scene_manifest.json"

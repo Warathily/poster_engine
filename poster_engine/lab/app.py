@@ -1064,8 +1064,10 @@ class PosterLabController:
         self,
         uploaded_path: Optional[str],
         selected_asset_id: Optional[str],
+        scene_mode: str,
         depth_model: str,
         num_layers: int,
+        max_shift_ratio: float,
         enable_subject: bool,
         enable_bokeh: bool,
         aperture: float,
@@ -1112,14 +1114,17 @@ class PosterLabController:
                 source_note = "自动串联完成去字底图后执行景深建层"
 
         cfg = LiveActionDepthConfig(
+            scene_mode=scene_mode,  # type: ignore[arg-type]
             depth_model=depth_model,  # type: ignore[arg-type]
             device="auto",
             enable_subject_guidance=bool(enable_subject),
             num_spatial_layers=int(num_layers),
+            max_shift_ratio=float(max_shift_ratio),
             enable_optical_bokeh=bool(enable_bokeh),
             aperture=float(aperture),
             focus_depth=None if auto_focus else float(focus_depth),
             bokeh_shape=bokeh_shape,  # type: ignore[arg-type]
+            generate_rack_focus_panel=False,
             enable_title_drop_shadow=bool(enable_title_shadow),
             auto_unload=True,
         )
@@ -1149,21 +1154,25 @@ class PosterLabController:
             max_shift_ratio=cfg.max_shift_ratio,
             focus_depth=res.focus_depth_used,
             title=f"轨道 1 真人影视景深 — {poster.asset_id}",
-            subtitle=f"{len(active_stack.layers)} layers · Focus z={res.focus_depth_used:.2f} · {'Bokeh' if (webgl_use_bokeh and enable_bokeh) else 'Sharp'}",
+            subtitle=f"{len(active_stack.layers)} layers · Focus z={res.focus_depth_used:.2f} · MaxShift={cfg.max_shift_ratio:.3f}",
             height_px=600,
             max_texture_dim=960,
         )
+        def _layer_tag(ly):
+            if ly.is_rigid:
+                return "刚性文字"
+            return "16bit深度变形" if ly.allow_depth_warp else "形状锁定(可虚化)"
         gallery = [
-            (_rgba_on_checkerboard(ly.rgba), f"{i}: {ly.name} (z={ly.closeness:.2f}, {'刚性' if ly.is_rigid else '16bit深度'})")
+            (_rgba_on_checkerboard(ly.rgba), f"{i}: {ly.name} (z={ly.closeness:.2f}, {_layer_tag(ly)})")
             for i, ly in enumerate(active_stack.layers)
         ]
         m = res.metrics
         summary_md = (
-            f"### 真人影视景深与散景完成 — `{poster.asset_id}` ({m['width']}×{m['height']})\n"
-            f"- **底图来源**：{source_note} | **深度模型**：`{m['depth_model']}` | **分层策略**：`{m['strategy']}`\n"
-            f"- **图层结构**：`{m['spatial_layer_count']}` 场景层 → 共 **`{m['total_layer_count']}`** 层（主体引导 `{'已启用' if m['subject_valid'] else '纯深度'}`，含独立悬浮标题/副标题）\n"
-            f"- **光学散景**：焦点 `z = {m['focus_depth_used']:.2f}` (`{m['focus_mode']}`) | 光圈 `{m['aperture']:.2f}` | 散景核 `{m['bokeh_shape']}`\n"
-            f"- **性能与显存**：总耗时 `{m['total_time_ms']/1000:.2f} s`（深度 `{m['depth_ms']/1000:.2f}s` + 主体 `{m['subject_ms']/1000:.2f}s` + 补全 `{m['layer_build_ms']/1000:.2f}s` + 散景 `{m['bokeh_render_ms']/1000:.2f}s`）| **峰值显存**：`{m['peak_vram_mb']:.1f} MiB`"
+            f"### 真人影视景深完成 — `{poster.asset_id}` ({m['width']}×{m['height']})\n"
+            f"- **底图来源**：{source_note} | **模式**：`{m['scene_mode']}` / `{m['strategy']}` | **深度模型**：`{m['depth_model']}`\n"
+            f"- **图层结构**：`{m['spatial_layer_count']}` 场景层 → 共 **`{m['total_layer_count']}`** 层（主体整层保护 `{'已启用' if m['subject_valid'] else '安全降级'}`，最大位移 `{m['max_shift_ratio']:.3f}`）\n"
+            f"- **分层虚化（艺术控制）**：`{'开启' if m['bokeh_enabled'] else '关闭'}` | 焦点 `z = {m['focus_depth_used']:.2f}` (`{m['focus_mode']}`) | 虚化强度 `{m['aperture']:.2f}` | 核形 `{m['bokeh_shape']}`\n"
+            f"- **性能与显存**：总耗时 `{m['total_time_ms']/1000:.2f} s` | **峰值显存**：`{m['peak_vram_mb']:.1f} MiB`"
         )
         return (
             webgl_html,
@@ -1183,9 +1192,10 @@ class PosterLabController:
         aperture: float,
         focus_depth: float,
         bokeh_shape: str,
+        max_shift_ratio: float,
         webgl_use_bokeh: bool,
     ):
-        """Instant Bokeh re-render from cached sharp_stack (~0.4s, zero GPU model reload!)."""
+        """Instant Bokeh / shift re-render from cached sharp_stack (<1s, zero GPU model reload!)."""
         if self._last_live_result is None:
             return gr.update(), gr.update(), gr.update()
         res = self._last_live_result
@@ -1206,15 +1216,19 @@ class PosterLabController:
             yaw_deg=0.0,
             pitch_deg=0.0,
             depth_strength=1.0,
-            max_shift_ratio=0.025,
+            max_shift_ratio=float(max_shift_ratio),
             focus_depth=float(focus_depth),
             title=f"轨道 1 真人影视景深 — {self._last_live_asset_id or ''}",
-            subtitle=f"{len(active_stack.layers)} layers · Focus z={float(focus_depth):.2f} · Aperture={float(aperture):.2f}",
+            subtitle=f"{len(active_stack.layers)} layers · Focus z={float(focus_depth):.2f} · Blur={float(aperture):.2f} · MaxShift={float(max_shift_ratio):.3f}",
             height_px=600,
             max_texture_dim=960,
         )
+        def _layer_tag(ly):
+            if ly.is_rigid:
+                return "刚性文字"
+            return "16bit深度变形" if ly.allow_depth_warp else "形状锁定(可虚化)"
         gallery = [
-            (_rgba_on_checkerboard(ly.rgba), f"{i}: {ly.name} (z={ly.closeness:.2f}, {'刚性' if ly.is_rigid else '16bit深度'})")
+            (_rgba_on_checkerboard(ly.rgba), f"{i}: {ly.name} (z={ly.closeness:.2f}, {_layer_tag(ly)})")
             for i, ly in enumerate(active_stack.layers)
         ]
         return webgl_html, dof_rgb, gallery
@@ -1262,14 +1276,18 @@ class PosterLabController:
                     dmap = read_depth_16bit_png(bundle_dir / item["depth_16bit_file"])
                 if item.get("is_background") and dmap is not None:
                     bg_d = dmap
+                is_rig = bool(item.get("is_rigid", False))
+                default_warp = (not is_rig) and (item.get("name") != "fg_subject")
+                allow_warp = bool(item.get("allow_depth_warp", default_warp))
                 layers.append(
                     ParallaxLayer(
                         name=item["name"],
                         rgba=rgba,
                         closeness=float(item["closeness"]),
                         is_background=bool(item.get("is_background", False)),
-                        is_rigid=bool(item.get("is_rigid", False)),
+                        is_rigid=is_rig,
                         depth_map_01=dmap,
+                        allow_depth_warp=allow_warp,
                     )
                 )
             return MultiLayerStack(
@@ -1283,11 +1301,16 @@ class PosterLabController:
         sharp_stack = _load_stack(mf.get("sharp_layers", []), "live_action_depth_layers")
         bokeh_entries = mf.get("bokeh_layers", [])
         if bokeh_entries:
-            # Copy per-layer depth maps from sharp_layers so bokeh WebGL keeps DepthFlow relief!
+            # Copy per-layer depth maps & allow_depth_warp from sharp_layers so reloaded assets keep exact warp rules!
             for bi, be in enumerate(bokeh_entries):
                 if bi < len(mf.get("sharp_layers", [])):
-                    be = {**be, "depth_16bit_file": mf["sharp_layers"][bi].get("depth_16bit_file"),
-                          "is_background": mf["sharp_layers"][bi].get("is_background", False)}
+                    se = mf["sharp_layers"][bi]
+                    be = {
+                        **be,
+                        "depth_16bit_file": se.get("depth_16bit_file"),
+                        "is_background": se.get("is_background", False),
+                        "allow_depth_warp": be.get("allow_depth_warp", se.get("allow_depth_warp", not se.get("is_rigid", False))),
+                    }
                     bokeh_entries[bi] = be
             bokeh_stack = _load_stack(bokeh_entries, "live_action_cinema_bokeh")
         else:
@@ -1298,8 +1321,9 @@ class PosterLabController:
         parallax_rgb = read_image_rgb(bundle_dir / mf["files"]["parallax_grid"])
         depth_vis_rgb = read_image_rgb(bundle_dir / mf["files"]["depth_vis"])
         refined_d = read_depth_16bit_png(bundle_dir / mf["files"]["refined_depth_16bit"])
+        saved_shift = float(m.get("max_shift_ratio", mf.get("config", {}).get("max_shift_ratio", 0.008)))
 
-        # Cache so user can immediately drag Aperture / Focus sliders for <1s live rack-focus!
+        # Cache so user can immediately drag Blur / Focus sliders for <1s live rerender!
         self._last_live_result = LiveActionDepthResult(
             raw_depth=refined_d,
             refined_closeness=refined_d,
@@ -1316,30 +1340,34 @@ class PosterLabController:
         )
         self._last_live_asset_id = bundle_dir.name
 
-        active_stack = bokeh_stack if webgl_use_bokeh else sharp_stack
+        active_stack = bokeh_stack if (webgl_use_bokeh and m.get("bokeh_enabled", True)) else sharp_stack
         webgl_html = build_multilayer_webgl_html(
             active_stack,
             yaw_deg=0.0,
             pitch_deg=0.0,
             depth_strength=1.0,
-            max_shift_ratio=0.025,
+            max_shift_ratio=saved_shift,
             focus_depth=focus_z,
             title=f"轨道 1 真人影视景深（已加载实测结果）— {bundle_dir.name}",
-            subtitle=f"{len(active_stack.layers)} layers · Focus z={focus_z:.2f} · {'Bokeh' if webgl_use_bokeh else 'Sharp'}",
+            subtitle=f"{len(active_stack.layers)} layers · Focus z={focus_z:.2f} · MaxShift={saved_shift:.3f}",
             height_px=600,
             max_texture_dim=960,
         )
+        def _layer_tag(ly):
+            if ly.is_rigid:
+                return "刚性文字"
+            return "16bit深度变形" if ly.allow_depth_warp else "形状锁定(可虚化)"
         gallery = [
-            (_rgba_on_checkerboard(ly.rgba), f"{i}: {ly.name} (z={ly.closeness:.2f}, {'刚性' if ly.is_rigid else '16bit深度'})")
+            (_rgba_on_checkerboard(ly.rgba), f"{i}: {ly.name} (z={ly.closeness:.2f}, {_layer_tag(ly)})")
             for i, ly in enumerate(active_stack.layers)
         ]
         summary_md = (
             f"### 已秒开实测景深结果 — `{bundle_dir.name}` ({w}×{h})\n"
-            f"- **目录**：`{bundle_dir}` | **策略**：`{m.get('strategy', '')}` | **图层**：`{len(active_stack.layers)}` 层\n"
-            f"- **焦点**：`z = {focus_z:.2f}` | **光圈**：`{m.get('aperture', 0.58)}` | **峰值显存**：`{m.get('peak_vram_mb', 0):.1f} MiB`\n"
-            f"- 提示：移动右侧 WebGL 画布鼠标体验 2.5D 立体视差，或直接调节下方**光圈/焦点滑块**点击“仅更新光圈/焦点”实时拉焦！"
+            f"- **目录**：`{bundle_dir}` | **策略**：`{m.get('strategy', '')}` | **图层**：`{len(active_stack.layers)}` 层 | **最大位移**：`{saved_shift:.3f}`\n"
+            f"- **焦点**：`z = {focus_z:.2f}` | **虚化强度（艺术控制）**：`{m.get('aperture', 0.0)}` | **峰值显存**：`{m.get('peak_vram_mb', 0):.1f} MiB`\n"
+            f"- 提示：移动右侧 WebGL 画布鼠标体验 2.5D 视差（人物层已锁形防撕裂），或调节下方**虚化强度/焦点/位移**点击“仅更新虚化/焦点/位移”实时预览！"
         )
-        return webgl_html, dof_rgb, rack_rgb, parallax_rgb, depth_vis_rgb, gallery, round(focus_z, 2), summary_md
+        return webgl_html, dof_rgb, rack_rgb, parallax_rgb, depth_vis_rgb, gallery, round(focus_z, 2), round(saved_shift, 3), summary_md
 
     # -------------------- Legacy full-typography comparison --------------------
     def run_typography_extraction(
@@ -1643,9 +1671,17 @@ def create_poster_lab_app(dataset_dir: Optional[Path] = None) -> gr.Blocks:
                             value=default_cached_live,
                         )
                         ld_load_cached_btn = gr.Button("秒开查看该景深与 2.5D WebGL 效果", variant="primary")
-                        gr.Markdown("---\n#### 或现算任意海报")
+                        gr.Markdown("---\n#### 或现算任意海报（默认防撕裂保守人物配置）")
                         ld_poster = gr.Dropdown(label="测试集海报", choices=all_choices, value=default_aid)
                         ld_upload = gr.Image(label="或上传真人影视海报", type="filepath", height=165)
+                        ld_scene_mode = gr.Radio(
+                            label="场景分层模式",
+                            choices=[
+                                ("人物保守模式（完整主体锁形不切分 — 推荐）", "character"),
+                                ("风景建筑模式（连续 multi-Otsu 深度分层）", "scenic"),
+                            ],
+                            value="character",
+                        )
                         ld_clean_scope = gr.Radio(
                             label="优先衔接的无字底图类型",
                             choices=[("全去字 clean_scene (all_text — 推荐)", "all_text"), ("仅去标题 (title_only)", "title_only")],
@@ -1656,44 +1692,51 @@ def create_poster_lab_app(dataset_dir: Optional[Path] = None) -> gr.Blocks:
                             choices=[("DA3-Small（细节更锐利 — 推荐）", "da3_small"), ("DA2-Small（结构稳健）", "da2_small")],
                             value="da3_small",
                         )
-                        ld_layers_sl = gr.Slider(label="场景空间层数（0=自动 2–4 层）", minimum=0, maximum=4, step=1, value=0)
+                        ld_shift_sl = gr.Slider(
+                            label="最大视差位移比例 (max_shift_ratio，防撕裂建议 0.008)",
+                            minimum=0.004,
+                            maximum=0.025,
+                            step=0.001,
+                            value=0.008,
+                        )
+                        ld_layers_sl = gr.Slider(label="风景模式空间层数（仅 scenic 生效，0=自动）", minimum=0, maximum=4, step=1, value=2)
                         with gr.Row():
-                            ld_subject_cb = gr.Checkbox(label="BiRefNet 主体边缘吸附", value=True)
-                            ld_shadow_cb = gr.Checkbox(label="标题悬浮微投影", value=True)
+                            ld_subject_cb = gr.Checkbox(label="BiRefNet 整体前景主体保护", value=True)
+                            ld_shadow_cb = gr.Checkbox(label="标题悬浮微投影", value=False)
 
-                        gr.Markdown("#### 电影光学景深散景（支持实时拉焦重渲染）")
+                        gr.Markdown("#### 分层虚化控制（艺术强度参数，非真实镜头光圈）")
                         with gr.Row():
-                            ld_bokeh_cb = gr.Checkbox(label="开启光学散景 Bokeh", value=True)
-                            ld_webgl_bokeh_cb = gr.Checkbox(label="WebGL 视差联动散景", value=True)
-                        ld_aperture_sl = gr.Slider(label="光圈散景强度 (Aperture)", minimum=0.0, maximum=1.0, step=0.05, value=0.55)
+                            ld_bokeh_cb = gr.Checkbox(label="开启分层虚化", value=False)
+                            ld_webgl_bokeh_cb = gr.Checkbox(label="WebGL 视差联动虚化", value=True)
+                        ld_aperture_sl = gr.Slider(label="虚化强度（艺术控制 0.0–1.0）", minimum=0.0, maximum=1.0, step=0.05, value=0.45)
                         ld_autofocus_cb = gr.Checkbox(label="自动对焦至主角/近景平面", value=True)
                         ld_focus_sl = gr.Slider(label="手动焦点平面 z（0=最远，1=最近）", minimum=0.0, maximum=1.0, step=0.02, value=0.68)
                         ld_shape_radio = gr.Radio(
-                            label="光圈叶片形状",
-                            choices=[("圆形散景 (Disc)", "disc"), ("六边形电影叶片 (Hexagon)", "hexagon")],
+                            label="虚化核形状",
+                            choices=[("圆形核 (Disc)", "disc"), ("六边形核 (Hexagon)", "hexagon")],
                             value="disc",
                         )
 
-                        ld_run_btn = gr.Button("生成真人影视景深分层与散景", variant="primary")
-                        ld_rerender_btn = gr.Button("仅更新光圈/焦点（免重算深度，<1秒）")
-                        ld_download = gr.File(label="下载完整景深与散景分层资产包 (.zip)")
+                        ld_run_btn = gr.Button("生成真人影视景深分层与预览", variant="primary")
+                        ld_rerender_btn = gr.Button("仅更新虚化/焦点/位移（免重算深度，<1秒）")
+                        ld_download = gr.File(label="下载完整景深与分层资产包 (.zip)")
                         ld_status = gr.Markdown("选择真人影视海报后开始构建。")
 
                     with gr.Column(scale=2):
                         ld_summary_md = gr.Markdown("")
-                        ld_webgl_out = gr.HTML(label="2.5D 立体景深 + 光学散景 WebGL 实时交互（移动鼠标体验视差）")
+                        ld_webgl_out = gr.HTML(label="2.5D 立体景深 WebGL 实时交互（人物层锁形防撕裂）")
                         with gr.Tabs():
-                            with gr.Tab("电影光学景深成片 & 拉焦三联对比"):
-                                ld_dof_out = gr.Image(label="0° 电影级大光圈光学景深成片 (dof_bokeh.png)", type="numpy")
-                                ld_rack_out = gr.Image(label="全清晰 vs 自动对焦散景 vs 远景拉焦 对比", type="numpy")
+                            with gr.Tab("成片输出 & 对比"):
+                                ld_dof_out = gr.Image(label="0° 当前成片输出 (dof_bokeh.png)", type="numpy")
+                                ld_rack_out = gr.Image(label="锐利原层 vs 当前输出 对比", type="numpy")
                             with gr.Tab("多角度立体视差 & 精修深度图"):
                                 ld_parallax_out = gr.Image(label="左 (-10°) / 正 (0°) / 右 (+10°) 立体视差检查", type="numpy")
-                                ld_depth_vis_out = gr.Image(label="主体边缘吸附精修深度图 (INFERNO: 亮黄=近，暗紫=远)", type="numpy")
-                            with gr.Tab("拆解图层画廊（背景 → 主体 → 阴影 → 悬浮标题）"):
+                                ld_depth_vis_out = gr.Image(label="精修深度图 (INFERNO: 亮黄=近，暗紫=远)", type="numpy")
+                            with gr.Tab("拆解图层画廊（背景 → 锁形主体 → 悬浮标题）"):
                                 ld_gallery_out = gr.Gallery(label="多层 RGBA 拆解图", columns=4, height=360, object_fit="contain")
 
                 ld_run_btn.click(
-                    lambda: (None, None, None, None, None, [], None, "正在基于无字底图计算连续深度、主体吸附、LDI 窄带补全与分层散景…"),
+                    lambda: (None, None, None, None, None, [], None, "正在基于无字底图计算连续深度、完整主体锁定与局部遮挡补全…"),
                     inputs=[],
                     outputs=[ld_webgl_out, ld_dof_out, ld_rack_out, ld_parallax_out, ld_depth_vis_out, ld_gallery_out, ld_download, ld_status],
                     queue=False,
@@ -1702,8 +1745,10 @@ def create_poster_lab_app(dataset_dir: Optional[Path] = None) -> gr.Blocks:
                     inputs=[
                         ld_upload,
                         ld_poster,
+                        ld_scene_mode,
                         ld_depth_model,
                         ld_layers_sl,
+                        ld_shift_sl,
                         ld_subject_cb,
                         ld_bokeh_cb,
                         ld_aperture_sl,
@@ -1728,7 +1773,7 @@ def create_poster_lab_app(dataset_dir: Optional[Path] = None) -> gr.Blocks:
                     concurrency_limit=1,
                     concurrency_id="poster_gpu",
                 ).then(
-                    lambda: "真人影视景深与散景已完成！可拖动上方光圈/焦点滑块点击“仅更新光圈/焦点”实时拉焦。",
+                    lambda: "真人影视景深已完成！可拖动上方虚化强度/焦点/位移滑块点击“仅更新虚化/焦点/位移”实时预览。",
                     inputs=[],
                     outputs=[ld_status],
                     queue=False,
@@ -1745,13 +1790,14 @@ def create_poster_lab_app(dataset_dir: Optional[Path] = None) -> gr.Blocks:
                         ld_depth_vis_out,
                         ld_gallery_out,
                         ld_focus_sl,
+                        ld_shift_sl,
                         ld_summary_md,
                     ],
                 )
 
                 ld_rerender_btn.click(
                     ctrl.rerender_live_bokeh,
-                    inputs=[ld_bokeh_cb, ld_aperture_sl, ld_focus_sl, ld_shape_radio, ld_webgl_bokeh_cb],
+                    inputs=[ld_bokeh_cb, ld_aperture_sl, ld_focus_sl, ld_shape_radio, ld_shift_sl, ld_webgl_bokeh_cb],
                     outputs=[ld_webgl_out, ld_dof_out, ld_gallery_out],
                 )
 

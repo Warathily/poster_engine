@@ -1,16 +1,18 @@
-"""CLI for Track 1: Live-Action Cinema Depth Stratification & Linear-Light Bokeh.
+"""CLI for Track 1: Live-Action Cinema Depth Stratification & Layered Optical Blur.
 
 Consumes `clean_scene.png` (and optional `title_rgba.png` / `subtitle_rgba.png`) to
-produce continuous 16-bit depth, subject-aware LDI RGBA layers with narrow-band
-disocclusion inpainting, cinema optical DoF Bokeh, rack-focus comparisons, and
-stereo parallax previews.
+produce continuous 16-bit depth, anti-tear character-locked or scenic LDI RGBA layers
+with narrow-band disocclusion inpainting, layered optical blur, and stereo previews.
 
 Examples:
-  # Auto-locate clean_scene (all_text) & linked title layers for a dataset poster
-  python scripts/run_live_action_depth.py --input 02_lotr_fellowship
+  # Anti-tear conservative debug baseline (character-locked 2-plane, small 0.008 shift, blur/shadow off)
+  python scripts/run_live_action_depth.py --input 07_avengers_endgame --preset anti_tear_debug
 
-  # Specify explicit clean_scene dir and title dir with hexagonal f/1.4 bokeh
-  python scripts/run_live_action_depth.py --clean-dir outputs/clean_scene_validation/06_dune_all_text --bokeh-shape hexagon --aperture 0.65
+  # Character mode with gentle layered blur
+  python scripts/run_live_action_depth.py --input 06_dune --scene-mode character --max-shift-ratio 0.010 --aperture 0.45
+
+  # Explicit scenic/architectural poster using continuous multi-Otsu strata
+  python scripts/run_live_action_depth.py --input 21_grand_budapest --scene-mode scenic --layers 3
 """
 
 from __future__ import annotations
@@ -41,16 +43,30 @@ def main() -> int:
     parser.add_argument("--input", default=None, help="测试集 asset_id 或海报原图路径")
     parser.add_argument("--clean-dir", type=Path, default=None, help="已有 clean_scene 目录（含 clean_scene.png）")
     parser.add_argument("--title-dir", type=Path, default=None, help="可选：已有 MovieTitleEngine 目录（含 title_rgba.png）")
-    parser.add_argument("--scope", choices=("all_text", "title_only"), default="all_text", help="若需现算无字底图或自动检索时的偏好模式")
+    parser.add_argument("--scope", choices=("all_text", "title_only"), default="all_text", help="无字底图偏好模式")
+    parser.add_argument(
+        "--preset",
+        choices=("default", "anti_tear_debug"),
+        default="default",
+        help="anti_tear_debug=保守防撕裂调试配置（人物整层锁定、小位移 0.008、关闭虚化与投影）",
+    )
+    parser.add_argument(
+        "--scene-mode",
+        choices=("character", "scenic"),
+        default="character",
+        help="character=人物保守模式（完整主体不按深度切分）；scenic=风景建筑模式（连续 multi-Otsu 分层）",
+    )
     parser.add_argument("--depth-model", choices=("da3_small", "da2_small"), default="da3_small")
     parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
-    parser.add_argument("--layers", type=int, default=0, help="空间层数：0=自动(2-4)，或手动指定 1..4")
-    parser.add_argument("--aperture", type=float, default=0.55, help="光圈散景强度（0=全清晰，0.55=电影浅景深，1.0=强散景）")
+    parser.add_argument("--layers", type=int, default=2, help="风景模式空间层数（0=自动 2-4，或 1..4）")
+    parser.add_argument("--max-shift-ratio", type=float, default=0.012, help="最大视差位移比例（推荐调试期 0.008）")
+    parser.add_argument("--aperture", type=float, default=0.55, help="虚化强度艺术控制参数（0=清晰，1.0=强虚化）")
     parser.add_argument("--focus-depth", type=float, default=None, help="焦点平面近度 [0..1]；不填则自动对焦主体")
     parser.add_argument("--bokeh-shape", choices=("disc", "hexagon"), default="disc")
-    parser.add_argument("--no-bokeh", action="store_true", help="关闭光学散景虚化，仅输出锐利多层")
-    parser.add_argument("--no-subject", action="store_true", help="关闭 BiRefNet 主体引导深度精修")
+    parser.add_argument("--no-bokeh", action="store_true", help="关闭分层虚化，仅输出锐利多层")
+    parser.add_argument("--no-subject", action="store_true", help="关闭 BiRefNet 主体引导")
     parser.add_argument("--no-title-shadow", action="store_true", help="关闭标题悬浮微投影")
+    parser.add_argument("--rack-focus", action="store_true", help="额外渲染另一焦点的对比图（批量默认关闭以省算力）")
     parser.add_argument("--inpaint-backend", choices=("lama", "opencv_fast"), default="lama")
     parser.add_argument("--output-dir", type=Path, default=None)
     args = parser.parse_args()
@@ -73,7 +89,6 @@ def main() -> int:
         stem = aid or src.stem
         clean_dir = find_existing_clean_scene_dir(stem, preferred_scope=args.scope)
         if clean_dir is None:
-            # Automatically run CleanScene (reusing existing title cache if present)
             if title_dir is None:
                 title_dir = find_existing_title_dir(src, asset_id=aid)
             cs_engine = PosterCleanSceneEngine(device=args.device)
@@ -93,18 +108,28 @@ def main() -> int:
         stem = clean_dir.name
 
     out_dir = args.output_dir or (default_outputs_root() / "live_action_depth" / stem)
-    cfg = LiveActionDepthConfig(
-        depth_model=args.depth_model,
-        device=args.device,
-        enable_subject_guidance=not args.no_subject,
-        num_spatial_layers=args.layers,
-        inpaint_backend=args.inpaint_backend,
-        enable_optical_bokeh=not args.no_bokeh,
-        aperture=args.aperture,
-        focus_depth=args.focus_depth,
-        bokeh_shape=args.bokeh_shape,
-        enable_title_drop_shadow=not args.no_title_shadow,
-    )
+    if args.preset == "anti_tear_debug":
+        cfg = LiveActionDepthConfig.anti_tear_debug(
+            device=args.device,
+            depth_model=args.depth_model,
+            inpaint_backend=args.inpaint_backend,
+        )
+    else:
+        cfg = LiveActionDepthConfig(
+            scene_mode=args.scene_mode,
+            depth_model=args.depth_model,
+            device=args.device,
+            enable_subject_guidance=not args.no_subject,
+            num_spatial_layers=args.layers,
+            max_shift_ratio=args.max_shift_ratio,
+            inpaint_backend=args.inpaint_backend,
+            enable_optical_bokeh=not args.no_bokeh,
+            aperture=args.aperture,
+            focus_depth=args.focus_depth,
+            bokeh_shape=args.bokeh_shape,
+            generate_rack_focus_panel=bool(args.rack_focus),
+            enable_title_drop_shadow=not args.no_title_shadow,
+        )
 
     engine = LiveActionDepthEngine(device=args.device)
     res = engine.process_from_dirs(clean_dir, title_dir=title_dir, cfg=cfg)

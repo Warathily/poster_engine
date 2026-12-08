@@ -11,10 +11,13 @@ from poster_engine.layers.live_action_depth import LiveActionDepthConfig, LiveAc
 from poster_engine.layers.subject_seg import PersonInstance
 from poster_engine.layers.vision_assist import (
     DeepSeekVisionSubjectAuditor,
+    DeepSeekVisionTitleAuditor,
     VisionAssistBudget,
     VisionAssistConfig,
+    parse_title_audit_json,
     parse_vision_audit_json,
     render_audit_thumbnail,
+    render_title_audit_thumbnail,
     should_trigger_vision_assist,
 )
 
@@ -300,6 +303,60 @@ class TestVisionAssistModule(unittest.TestCase):
         self.assertEqual(dec.exclude_box_ids, [])
         # Whole-canvas box [0,0,1000,1000] rejected, valid box kept
         self.assertEqual(dec.missed_subject_boxes_xyxy, [(100, 100, 300, 400)])
+
+    def test_title_auditor_thumbnail_cache_and_rescue_boxes(self) -> None:
+        h, w = 900, 600
+        poster = np.full((h, w, 3), (35, 30, 45), dtype=np.uint8)
+        thumb = render_title_audit_thumbnail(poster, title_rgba=None, subtitle_rgba=None, max_side=512)
+        self.assertLessEqual(max(thumb.shape[:2]), 512)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = {"n": 0}
+
+            def _post_title(url, headers, payload, timeout):
+                calls["n"] += 1
+                self.assertEqual(payload["model"], "deepseek-flash")
+                self.assertEqual(payload["thinking"], {"type": "disabled"})
+                self.assertEqual(payload["max_tokens"], 384)
+                return 200, {
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "title_split_ok": False,
+                                        "issue": "missing_title_and_subtitle",
+                                        "title_boxes": [[100, 400, 900, 560]],
+                                        "subtitle_boxes": [[260, 565, 740, 620]],
+                                    }
+                                )
+                            },
+                        }
+                    ]
+                }
+
+            cfg = VisionAssistConfig(mode="cost_saver", api_key="k", cache_dir=tmp)
+            auditor = DeepSeekVisionTitleAuditor(cfg, http_post=_post_title)
+
+            # Local extraction failed -> triggers audit & returns pixel boxes
+            d1 = auditor.audit(poster, local_title_ok=False, local_error="OCR mismatch", task_id="aot_test")
+            self.assertEqual(d1.source, "api")
+            self.assertFalse(d1.title_split_ok)
+            self.assertEqual(d1.title_boxes_xyxy, [(60, 360, 540, 504)])
+            self.assertEqual(d1.subtitle_boxes_xyxy, [(156, 508, 444, 558)])
+            self.assertEqual(calls["n"], 1)
+
+            # Re-auditing same task_id hits cache with 0 extra API calls
+            d2 = auditor.audit(poster, local_title_ok=False, task_id="aot_test")
+            self.assertEqual(d2.source, "cache")
+            self.assertEqual(d2.title_boxes_xyxy, d1.title_boxes_xyxy)
+            self.assertEqual(calls["n"], 1)
+
+            # Truncation discard check
+            parsed_bad = parse_title_audit_json('{"title_split_ok":false,"title_boxes":[[0,0,1000,1000]]}', image_width=600, image_height=900)
+            assert parsed_bad is not None
+            self.assertEqual(parsed_bad.title_boxes_xyxy, [])
 
 
 if __name__ == "__main__":

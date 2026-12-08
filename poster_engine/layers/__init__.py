@@ -1,5 +1,14 @@
 """Multi-layer RGBA decomposition package (V1 3-layer + V2 Text-First, LDI Depth-Aware, Qwen Guard, See-through PSD)."""
 
+from poster_engine.layers.anime_depth import (
+    AnimeBackdropStyle,
+    AnimeDepthConfig,
+    AnimeDepthEngine,
+    AnimeDepthResult,
+    build_anime_multiplane_strata,
+    classify_anime_backdrop,
+    refine_anime_cel_alpha,
+)
 from poster_engine.layers.clean_scene import (
     CleanSceneConfig,
     CleanSceneResult,
@@ -60,6 +69,8 @@ from poster_engine.layers.subject_seg import (
 )
 from poster_engine.layers.vision_assist import (
     DeepSeekVisionSubjectAuditor,
+    DeepSeekVisionTitleAuditor,
+    TitleAuditDecision,
     VisionAssistBudget,
     VisionAssistConfig,
     VisionAssistMode,
@@ -76,6 +87,10 @@ from poster_engine.layers.text_matting import LocalContrastTextAlphaMatter
 from poster_engine.layers.text_stroke_net import DEFAULT_TEXT_STROKE_WEIGHTS, NeuralTextStrokeMatter, TextStrokeNet
 
 __all__ = [
+    "AnimeBackdropStyle",
+    "AnimeDepthConfig",
+    "AnimeDepthEngine",
+    "AnimeDepthResult",
     "CleanSceneConfig",
     "CleanSceneResult",
     "DEFAULT_SEETHROUGH_ROOT",
@@ -83,6 +98,7 @@ __all__ = [
     "BiRefNetSubjectSegmenter",
     "BokehShape",
     "DeepSeekVisionSubjectAuditor",
+    "DeepSeekVisionTitleAuditor",
     "DepthModelChoice",
     "InpaintBackend",
     "LDIDepthLayeredReconstructor",
@@ -108,16 +124,19 @@ __all__ = [
     "SceneMode",
     "TextSeparationResult",
     "TextStrokeNet",
+    "TitleAuditDecision",
     "VisionAssistBudget",
     "VisionAssistConfig",
     "VisionAssistMode",
     "VisionAuditDecision",
     "bridge_billing_block_boxes",
+    "build_anime_multiplane_strata",
     "build_floating_title_shadow_rgba",
     "build_nontitle_removal_mask",
     "build_ocr_region_mask",
     "build_tight_text_removal_mask",
     "build_title_removal_mask",
+    "classify_anime_backdrop",
     "cluster_mask_regions",
     "colorize_depth_closeness",
     "complete_subject_alpha_with_persons",
@@ -133,6 +152,7 @@ __all__ = [
     "make_bokeh_kernel",
     "match_local_film_grain",
     "normalize_raw_depth",
+    "refine_anime_cel_alpha",
     "render_layered_cinema_bokeh",
     "run_seethrough_subprocess",
     "segment_missed_subject_regions",

@@ -446,6 +446,8 @@ def classify_title_ocr_exclusions(
     matches: list[tuple[int, int, int, int]] = []
     label_excluded_boxes: list[tuple[int, int, int, int]] = []
 
+    from difflib import SequenceMatcher
+
     for raw_text, box in ocr_items:
         text = normalize(raw_text)
         min_len = min(len(target), 4) if role == "subtitle" else 2
@@ -454,9 +456,25 @@ def classify_title_ocr_exclusions(
             or (len(text) >= min_len and text in target)
             or (role == "subtitle" and len(text) >= 2 and text in target_words)
         )
-        if belongs and text in target:
-            offset = target.index(text)
-            covered_text[offset : offset + len(text)] = True
+        matched_word_for_cov: Optional[str] = None
+        if not belongs and len(text) >= 4 and len(target) >= 4:
+            # Allow 1-char OCR misread on distressed/calligraphy fonts (e.g. "無限列車錫" vs "無限列車編", "attark" vs "attack")
+            if SequenceMatcher(None, text, target).ratio() >= 0.75:
+                belongs = True
+                matched_word_for_cov = target
+            else:
+                for tw in target_words:
+                    if len(tw) >= 4 and SequenceMatcher(None, text, tw).ratio() >= 0.78:
+                        belongs = True
+                        matched_word_for_cov = tw
+                        break
+        if belongs:
+            if text in target:
+                offset = target.index(text)
+                covered_text[offset : offset + len(text)] = True
+            elif matched_word_for_cov and matched_word_for_cov in target:
+                offset = target.index(matched_word_for_cov)
+                covered_text[offset : offset + len(matched_word_for_cov)] = True
         center_x, center_y = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
         inside_logo = x0 <= center_x < x1 and y0 <= center_y < y1
         non_title_label = any(
@@ -664,8 +682,23 @@ class MovieTitleEngine:
                     elif row["excluded"]:
                         retained.append(b)
                 rejected = retained
-                box = (min(b[0] for b in matches), min(b[1] for b in matches),
-                       max(b[2] for b in matches), max(b[3] for b in matches))
+                ocr_x0 = min(b[0] for b in matches)
+                ocr_y0 = min(b[1] for b in matches)
+                ocr_x1 = max(b[2] for b in matches)
+                ocr_y1 = max(b[3] for b in matches)
+                # Preserve trailing stylized/calligraphy glyphs inside the semantic subtitle
+                # width (e.g. "無限列車編" where OCR box ended before "編") unless a rejected
+                # credit box sits on that side.
+                same_row_rej = [rb for rb in rejected if abs(((rb[1] + rb[3]) / 2) - anchor_y) <= anchor_h * 0.7]
+                has_left_rej = any(rb[2] <= ocr_x0 + 8 for rb in same_row_rej)
+                has_right_rej = any(rb[0] >= ocr_x1 - 8 for rb in same_row_rej)
+                pad_x = max(6, round(anchor_h * 0.14))
+                pad_y = max(3, round(anchor_h * 0.08))
+                sub_x0 = ocr_x0 if has_left_rej else max(0, min(ocr_x0, x0) - pad_x)
+                sub_x1 = ocr_x1 if has_right_rej else min(w, max(ocr_x1, x1) + pad_x)
+                sub_y0 = max(0, min(ocr_y0, y0) - pad_y)
+                sub_y1 = min(h, max(ocr_y1, y1) + pad_y)
+                box = (sub_x0, sub_y0, sub_x1, sub_y1)
             else:
                 # Keep logo flourishes beyond approximate semantic boundaries;
                 # wide flat titles need proportional horizontal breathing room.
@@ -692,13 +725,15 @@ class MovieTitleEngine:
         return aligned, exclusions, evidence
 
     def _local_probability(self, rgb: np.ndarray, role: str, budget: int) -> tuple[np.ndarray, int]:
-        specialist = "textseg" if role == "title" else "hiertext"
-        logits = self.segmenter._infer_single_crop_logits(rgb, specialist)
-        if role == "title":
-            # HierText can retain thin outlines omitted by the display-font
-            # specialist. Both see only the semantically located title crop.
-            logits = np.maximum(logits, self.segmenter._infer_single_crop_logits(rgb, "hiertext"))
         h, w = rgb.shape[:2]
+        # Large stylized/calligraphy subtitles (e.g. brush kanji) benefit from combining
+        # TextSeg + HierText just like main titles so thick brush strokes are never dropped.
+        dual_expert = role == "title" or h >= 56
+        specialist = "textseg" if role == "title" else "hiertext"
+        secondary = "hiertext" if role == "title" else "textseg"
+        logits = self.segmenter._infer_single_crop_logits(rgb, specialist)
+        if dual_expert:
+            logits = np.maximum(logits, self.segmenter._infer_single_crop_logits(rgb, secondary))
         # Local crops already replace whole-poster inference. Only oversized
         # crops need native-resolution sliding windows, always sequential.
         if max(h, w) <= self.profile.tile_size * 1.5:
@@ -720,9 +755,9 @@ class MovieTitleEngine:
         weight = np.zeros_like(acc)
         for x0, y0, x1, y1 in boxes:
             tile_logits = self.segmenter._infer_single_crop_logits(rgb[y0:y1, x0:x1], specialist)
-            if role == "title":
+            if dual_expert:
                 tile_logits = np.maximum(tile_logits, self.segmenter._infer_single_crop_logits(
-                    rgb[y0:y1, x0:x1], "hiertext"))
+                    rgb[y0:y1, x0:x1], secondary))
             window = _cosine_window_2d(y1 - y0, x1 - x0)
             acc[y0:y1, x0:x1] += tile_logits * window
             weight[y0:y1, x0:x1] += window
@@ -732,16 +767,17 @@ class MovieTitleEngine:
         logits = merge_tiled_logits(logits, tile_logits, weight)
         return self.segmenter._sigmoid_np(logits), len(boxes)
 
-    def extract(self, rgb: np.ndarray) -> TitleExtraction:
-        started = time.perf_counter()
-        if rgb.ndim != 3 or rgb.shape[2] != 3 or rgb.dtype != np.uint8:
-            raise ValueError("标题引擎要求 uint8 RGB 原图")
-        if not torch.cuda.is_available():
-            raise RuntimeError("固定配置要求 CUDA")
-        if not self.segmenter.has_specialist("textseg") or not self.segmenter.has_specialist("hiertext") or not self.segmenter.is_available():
-            raise FileNotFoundError("缺少 Hi-SAM 主干或 TextSeg/HierText 权重；不回退旧引擎")
-        regions, semantic = self.locator.locate(rgb)
-        regions, exclusions, alignment = self._align_regions(rgb, regions)
+    def _segment_and_matte_regions(
+        self,
+        rgb: np.ndarray,
+        regions: list[TitleRegion],
+        exclusions: list[list[tuple[int, int, int, int]]],
+        *,
+        semantic: dict,
+        alignment: list[dict],
+        started: float,
+        skip_empty_regions: bool = False,
+    ) -> TitleExtraction:
         h, w = rgb.shape[:2]
         patches = []
         used_tiles = 0
@@ -780,9 +816,13 @@ class MovieTitleEngine:
                 prob[excl_mask] = 0
                 edge_alpha = matter.predict(crop, prob, bbox_xyxy=(x0, y0, x1, y1), full_rgb=rgb)
                 edge_alpha[excl_mask] = 0
-                layers[region.role][y0:y1, x0:x1] = matte_title_crop(
-                    crop, prob, self.profile.boundary_radius, edge_alpha=edge_alpha,
-                )
+                try:
+                    layers[region.role][y0:y1, x0:x1] = matte_title_crop(
+                        crop, prob, self.profile.boundary_radius, edge_alpha=edge_alpha,
+                    )
+                except ValueError:
+                    if not skip_empty_regions:
+                        raise
             matte_peak = torch.cuda.max_memory_allocated()/2**20
         finally:
             matter.unload()
@@ -808,6 +848,69 @@ class MovieTitleEngine:
             "scope": "movie_title_and_visible_subtitle_only",
             "quality_status": "automatic_output_requires_visual_inspection",
         })
+
+    def extract(self, rgb: np.ndarray) -> TitleExtraction:
+        started = time.perf_counter()
+        if rgb.ndim != 3 or rgb.shape[2] != 3 or rgb.dtype != np.uint8:
+            raise ValueError("标题引擎要求 uint8 RGB 原图")
+        if not torch.cuda.is_available():
+            raise RuntimeError("固定配置要求 CUDA")
+        if not self.segmenter.has_specialist("textseg") or not self.segmenter.has_specialist("hiertext") or not self.segmenter.is_available():
+            raise FileNotFoundError("缺少 Hi-SAM 主干或 TextSeg/HierText 权重；不回退旧引擎")
+        regions, semantic = self.locator.locate(rgb)
+        regions, exclusions, alignment = self._align_regions(rgb, regions)
+        return self._segment_and_matte_regions(
+            rgb, regions, exclusions, semantic=semantic, alignment=alignment, started=started
+        )
+
+    def extract_from_guided_boxes(
+        self,
+        rgb: np.ndarray,
+        *,
+        title_boxes: list[tuple[int, int, int, int]],
+        subtitle_boxes: Optional[list[tuple[int, int, int, int]]] = None,
+        source_tag: str = "deepseek_vision_guided",
+    ) -> TitleExtraction:
+        """Run local Hi-SAM + alpha matting inside vision-audited guided boxes (never raw box masks)."""
+        started = time.perf_counter()
+        if rgb.ndim != 3 or rgb.shape[2] != 3 or rgb.dtype != np.uint8:
+            raise ValueError("标题引擎要求 uint8 RGB 原图")
+        if not torch.cuda.is_available():
+            raise RuntimeError("固定配置要求 CUDA")
+        if not self.segmenter.has_specialist("textseg") or not self.segmenter.has_specialist("hiertext") or not self.segmenter.is_available():
+            raise FileNotFoundError("缺少 Hi-SAM 主干或 TextSeg/HierText 权重；不回退旧引擎")
+
+        h, w = rgb.shape[:2]
+        regions: list[TitleRegion] = []
+
+        def _pad_box(box: tuple[int, int, int, int], role: str) -> tuple[int, int, int, int]:
+            x0, y0, x1, y1 = [int(v) for v in box]
+            bw, bh = max(1, x1 - x0), max(1, y1 - y0)
+            my = max(8, round(bh * (0.12 if role == "title" else 0.10)))
+            mx = max(8, round(bw * 0.04))
+            return (max(0, x0 - mx), max(0, y0 - my), min(w, x1 + mx), min(h, y1 + my))
+
+        for b in title_boxes:
+            pb = _pad_box(b, "title")
+            if pb[2] > pb[0] and pb[3] > pb[1]:
+                regions.append(TitleRegion("title", f"[{source_tag}:title]", pb))
+        for b in (subtitle_boxes or []):
+            pb = _pad_box(b, "subtitle")
+            if pb[2] > pb[0] and pb[3] > pb[1]:
+                regions.append(TitleRegion("subtitle", f"[{source_tag}:subtitle]", pb))
+        if not regions:
+            raise ValueError("视觉引导标题框为空，无法执行局部精抠")
+
+        exclusions: list[list[tuple[int, int, int, int]]] = [[] for _ in regions]
+        return self._segment_and_matte_regions(
+            rgb,
+            regions,
+            exclusions,
+            semantic={"source": source_tag, "title_boxes": [list(b) for b in title_boxes], "subtitle_boxes": [list(b) for b in (subtitle_boxes or [])]},
+            alignment=[{"role": r.role, "guided_by": source_tag} for r in regions],
+            started=started,
+            skip_empty_regions=True,
+        )
 
     @staticmethod
     def export(out_dir: Path, source: Path, result: TitleExtraction) -> Path:

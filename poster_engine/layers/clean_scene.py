@@ -1598,6 +1598,93 @@ class PosterCleanSceneEngine:
         )
         return clean_res, title_res
 
+    def clean_poster_with_title_audit(
+        self,
+        image_rgb: np.ndarray,
+        *,
+        cfg: Optional[CleanSceneConfig] = None,
+        title_audit_cfg: Optional[Any] = None,
+        task_id: Optional[str] = None,
+        title_engine: Optional[Any] = None,
+        title_auditor: Optional[Any] = None,
+    ) -> tuple[CleanSceneResult, Optional[Any], dict[str, Any]]:
+        """Run MovieTitleEngine -> optional DeepSeek Vision title split audit & guided Hi-SAM rescue -> clean_scene.
+
+        When local title extraction fails (e.g. stylized anime calligraphy) or fails visual completeness
+        audit, DeepSeek Vision returns normalized title/subtitle boxes which ONLY guide local Hi-SAM +
+        alpha matting (never pasted directly as masks). Fails cleanly back to local behavior on any error.
+        """
+        from poster_engine.layers.vision_assist import DeepSeekVisionTitleAuditor, VisionAssistConfig
+        from poster_engine.typography.title_engine import MovieTitleEngine
+
+        h, w = image_rgb.shape[:2]
+        engine = title_engine or MovieTitleEngine()
+        title_res = None
+        local_err: Optional[str] = None
+        try:
+            title_res = engine.extract(image_rgb)
+        except Exception as exc:
+            local_err = f"{type(exc).__name__}: {exc}"
+            title_res = None
+
+        audit_meta: dict[str, Any] = {"source": "skipped", "reason": "mode_off", "rescued": False}
+        va_cfg = title_audit_cfg if title_audit_cfg is not None else VisionAssistConfig(mode="off")
+        if getattr(va_cfg, "mode", "off") != "off":
+            auditor = title_auditor or DeepSeekVisionTitleAuditor(va_cfg)
+            t_rgba = title_res.layers.get("title") if title_res is not None else None
+            s_rgba = title_res.layers.get("subtitle") if title_res is not None else None
+            dec = auditor.audit(
+                image_rgb,
+                title_rgba=t_rgba,
+                subtitle_rgba=s_rgba,
+                local_title_ok=title_res is not None,
+                local_error=local_err,
+                task_id=task_id,
+            )
+            audit_meta = {**dec.to_dict(), "local_error": local_err, "rescued": False}
+
+            if not dec.title_split_ok and dec.has_rescue_boxes():
+                try:
+                    rescued_res = engine.extract_from_guided_boxes(
+                        image_rgb,
+                        title_boxes=dec.title_boxes_xyxy,
+                        subtitle_boxes=dec.subtitle_boxes_xyxy,
+                    )
+                    rescued_cov = float(np.mean(rescued_res.layers["combined"][:, :, 3] > 24))
+                    if 0.001 <= rescued_cov <= 0.55:
+                        title_res = rescued_res
+                        audit_meta["rescued"] = True
+                        audit_meta["rescued_coverage"] = round(rescued_cov, 5)
+                    else:
+                        audit_meta["rescue_rejected"] = f"extreme_coverage_{rescued_cov:.4f}"
+                except Exception as r_exc:
+                    audit_meta["rescue_error"] = f"{type(r_exc).__name__}: {r_exc}"
+
+        if title_res is not None:
+            region_boxes = [tuple(int(v) for v in r.bbox_xyxy) for r in title_res.regions]
+            excluded_boxes = [
+                tuple(int(v) for v in row["bbox_xyxy"])
+                for entry in title_res.report.get("alignment", [])
+                for row in entry.get("local_ocr", [])
+                if row.get("excluded") and row.get("bbox_xyxy") and len(row["bbox_xyxy"]) == 4
+            ]
+            clean_res = self.clean_from_title_layer(
+                image_rgb,
+                title_res.layers["combined"],
+                title_region_boxes=region_boxes,
+                excluded_neighbor_boxes=excluded_boxes or None,
+                cfg=cfg,
+            )
+        else:
+            clean_res = self.clean_from_title_layer(
+                image_rgb,
+                np.zeros((h, w, 4), dtype=np.uint8),
+                cfg=cfg,
+            )
+
+        clean_res.report["title_audit"] = audit_meta
+        return clean_res, title_res, audit_meta
+
     @staticmethod
     def export(
         out_dir: Path,

@@ -280,6 +280,212 @@ class PersonInstanceDetector:
             if self.auto_unload:
                 self.unload()
 
+    def detect_persons_in_regions(
+        self,
+        image_rgb: np.ndarray,
+        regions_xyxy: list[tuple[int, int, int, int]],
+        *,
+        score_threshold: float = 0.25,
+        pad_ratio: float = 0.25,
+    ) -> tuple[list[PersonInstance], dict[str, Any]]:
+        """Run zoomed local Mask R-CNN re-detection inside candidate regions missed globally."""
+        h, w = image_rgb.shape[:2]
+        if not regions_xyxy:
+            return [], {"regions_checked": 0, "persons_found": 0, "peak_vram_mb": 0.0}
+
+        t0 = time.perf_counter()
+        peak_mb = 0.0
+        found: list[PersonInstance] = []
+        try:
+            device = self._load()
+            for rx0, ry0, rx1, ry1 in regions_xyxy:
+                rw, rh = max(1, rx1 - rx0), max(1, ry1 - ry0)
+                px = max(32, int(round(max(rw, rh) * pad_ratio)))
+                py = max(32, int(round(max(rw, rh) * pad_ratio)))
+                cx0, cy0 = max(0, rx0 - px), max(0, ry0 - py)
+                cx1, cy1 = min(w, rx1 + px), min(h, ry1 + py)
+                crop = image_rgb[cy0:cy1, cx0:cx1]
+                ch, cw = crop.shape[:2]
+                if min(ch, cw) < 48:
+                    continue
+
+                scale = min(1.0, float(self.max_side) / float(max(ch, cw)))
+                if scale < 1.0:
+                    sw, sh = max(64, int(round(cw * scale))), max(64, int(round(ch * scale)))
+                    small = cv2.resize(crop, (sw, sh), interpolation=cv2.INTER_AREA)
+                else:
+                    small = crop
+
+                x = torch.from_numpy(small).permute(2, 0, 1).float().to(device) / 255.0
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                    torch.cuda.reset_peak_memory_stats(device)
+                with torch.inference_mode():
+                    out = self._model([x])[0]
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                    peak_mb = max(peak_mb, torch.cuda.max_memory_allocated(device) / (1024.0 * 1024.0))
+
+                labels = out["labels"].detach().cpu().numpy()
+                scores = out["scores"].detach().cpu().numpy()
+                boxes = out["boxes"].detach().cpu().numpy() / scale
+                masks = out["masks"].detach().cpu().numpy()[:, 0]
+
+                min_area = max(250, int(round(rw * rh * 0.04)))
+                for lbl, sc, box, m in zip(labels, scores, boxes, masks):
+                    if int(lbl) != 1 or float(sc) < float(score_threshold):
+                        continue
+                    bx0 = cx0 + max(0, int(round(float(box[0]))))
+                    by0 = cy0 + max(0, int(round(float(box[1]))))
+                    bx1 = cx0 + min(cw, int(round(float(box[2]))))
+                    by1 = cy0 + min(ch, int(round(float(box[3]))))
+                    if bx1 <= bx0 or by1 <= by0:
+                        continue
+                    # Must overlap the requested candidate region meaningfully
+                    ix0, iy0 = max(bx0, rx0), max(by0, ry0)
+                    ix1, iy1 = min(bx1, rx1), min(by1, ry1)
+                    inter = max(0, ix1 - ix0) * max(0, iy1 - iy0)
+                    if inter <= 0 or (float(inter) / float(max(1, rw * rh))) < 0.15:
+                        continue
+
+                    m_crop = cv2.resize(m.astype(np.float32), (cw, ch), interpolation=cv2.INTER_LINEAR)
+                    if int(np.count_nonzero(m_crop >= 0.45)) < min_area:
+                        continue
+                    m_full = np.zeros((h, w), dtype=np.float32)
+                    m_full[cy0:cy1, cx0:cx1] = np.clip(m_crop, 0.0, 1.0)
+                    found.append(PersonInstance((bx0, by0, bx1, by1), float(sc), m_full))
+
+            return found, {
+                "regions_checked": len(regions_xyxy),
+                "persons_found": len(found),
+                "peak_vram_mb": round(peak_mb, 2),
+                "inference_time_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+        except Exception as exc:
+            return [], {
+                "regions_checked": len(regions_xyxy),
+                "persons_found": 0,
+                "error": f"{type(exc).__name__}: {exc}",
+                "peak_vram_mb": round(peak_mb, 2),
+                "inference_time_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+        finally:
+            if self.auto_unload:
+                self.unload()
+
+
+def _taper_crop_alpha_borders(
+    alpha_crop: np.ndarray,
+    *,
+    cx0: int,
+    cy0: int,
+    cx1: int,
+    cy1: int,
+    canvas_w: int,
+    canvas_h: int,
+) -> np.ndarray:
+    """Smoothly taper local rescue along interior crop edges so no rectangular seam appears."""
+    ch, cw = alpha_crop.shape[:2]
+    taper_x = max(12, min(36, int(round(cw * 0.06))))
+    taper_y = max(12, min(36, int(round(ch * 0.06))))
+    wx = np.ones((cw,), dtype=np.float32)
+    wy = np.ones((ch,), dtype=np.float32)
+    if cx0 > 0 and taper_x < cw:
+        wx[:taper_x] = np.linspace(0.0, 1.0, taper_x, dtype=np.float32)
+    if cx1 < canvas_w and taper_x < cw:
+        wx[-taper_x:] = np.linspace(1.0, 0.0, taper_x, dtype=np.float32)
+    if cy0 > 0 and taper_y < ch:
+        wy[:taper_y] = np.linspace(0.0, 1.0, taper_y, dtype=np.float32)
+    if cy1 < canvas_h and taper_y < ch:
+        wy[-taper_y:] = np.linspace(1.0, 0.0, taper_y, dtype=np.float32)
+    return (alpha_crop * (wy[:, None] * wx[None, :])).astype(np.float32)
+
+
+def segment_missed_subject_regions(
+    image_rgb: np.ndarray,
+    subject_alpha: np.ndarray,
+    regions_xyxy: list[tuple[int, int, int, int]],
+    *,
+    segmenter: BiRefNetSubjectSegmenter,
+    pad_ratio: float = 0.28,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Locally fine-segment missed candidate regions using zoomed BiRefNet (never uses raw boxes)."""
+    h, w = image_rgb.shape[:2]
+    merged = np.clip(np.asarray(subject_alpha, dtype=np.float32), 0.0, 1.0).copy()
+    if not regions_xyxy:
+        return merged, {"regions_checked": 0, "regions_accepted": 0, "regions_rejected": 0}
+
+    prev_auto = segmenter.auto_unload
+    segmenter.auto_unload = False
+    accepted = 0
+    rejected = 0
+    details: list[dict[str, Any]] = []
+    try:
+        for rx0, ry0, rx1, ry1 in regions_xyxy:
+            rw, rh = max(1, rx1 - rx0), max(1, ry1 - ry0)
+            px = max(32, int(round(max(rw, rh) * pad_ratio)))
+            py = max(32, int(round(max(rw, rh) * pad_ratio)))
+            cx0, cy0 = max(0, rx0 - px), max(0, ry0 - py)
+            cx1, cy1 = min(w, rx1 + px), min(h, ry1 + py)
+            crop = image_rgb[cy0:cy1, cx0:cx1]
+            ch, cw = crop.shape[:2]
+            if min(ch, cw) < 48:
+                rejected += 1
+                details.append({"region": [rx0, ry0, rx1, ry1], "status": "rejected_too_small"})
+                continue
+
+            loc_alpha, _ = segmenter.predict_alpha(crop)
+            loc_bin = loc_alpha >= 0.35
+            crop_cov = float(np.mean(loc_bin))
+            # Check that segmentation actually landed inside the requested inner target box
+            ix0, iy0 = max(0, rx0 - cx0), max(0, ry0 - cy0)
+            ix1, iy1 = min(cw, rx1 - cx0), min(ch, ry1 - cy0)
+            inner_mask = np.zeros((ch, cw), dtype=bool)
+            inner_mask[iy0:iy1, ix0:ix1] = True
+            inner_cov = float(np.mean(loc_bin[inner_mask])) if np.any(inner_mask) else 0.0
+
+            if crop_cov < 0.03 or crop_cov > 0.90 or inner_cov < 0.08:
+                rejected += 1
+                details.append({
+                    "region": [rx0, ry0, rx1, ry1],
+                    "status": "rejected_sanity",
+                    "crop_cov": round(crop_cov, 3),
+                    "inner_cov": round(inner_cov, 3),
+                })
+                continue
+
+            # Keep only connected components that intersect the requested target box
+            num_c, labels_c = cv2.connectedComponents(loc_bin.astype(np.uint8), connectivity=8)
+            touch_ids = np.unique(labels_c[inner_mask & (labels_c > 0)])
+            if touch_ids.size == 0:
+                rejected += 1
+                details.append({"region": [rx0, ry0, rx1, ry1], "status": "rejected_no_inner_component"})
+                continue
+
+            keep = np.isin(labels_c, touch_ids)
+            keep_dil = cv2.dilate(keep.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+            loc_clean = np.where(keep_dil, loc_alpha, 0.0).astype(np.float32)
+            loc_clean = _taper_crop_alpha_borders(
+                loc_clean, cx0=cx0, cy0=cy0, cx1=cx1, cy1=cy1, canvas_w=w, canvas_h=h
+            )
+            merged[cy0:cy1, cx0:cx1] = np.maximum(merged[cy0:cy1, cx0:cx1], loc_clean)
+            accepted += 1
+            details.append({
+                "region": [rx0, ry0, rx1, ry1],
+                "status": "accepted",
+                "crop_cov": round(crop_cov, 3),
+                "inner_cov": round(inner_cov, 3),
+            })
+    finally:
+        segmenter.auto_unload = prev_auto
+
+    return np.clip(merged, 0.0, 1.0).astype(np.float32), {
+        "regions_checked": len(regions_xyxy),
+        "regions_accepted": accepted,
+        "regions_rejected": rejected,
+        "details": details,
+    }
+
 
 def complete_subject_alpha_with_persons(
     image_rgb: np.ndarray,
@@ -290,30 +496,39 @@ def complete_subject_alpha_with_persons(
     min_overlap: float = 0.12,
     complete_overlap: float = 0.88,
     max_local_crops: int = 4,
+    forced_include_ids: Optional[set[int]] = None,
+    forced_exclude_ids: Optional[set[int]] = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Prevent decapitation / limb splitting by rescuing any partially-cut person instances.
 
     When a detected person overlaps `subject_alpha` partially (`min_overlap <= ov < complete_overlap`),
-    their head/upper body is in `fg_subject` while dark armor/clothing/limbs fell into `bg_scene`.
-    We union the intact person mask AND (when `segmenter` is provided) run zoomed local BiRefNet
-    on merged padded crops around those rescued persons to recover outstretched arms/hands crisply.
+    OR is explicitly flagged in `forced_include_ids` (1-based indices), their intact person mask is
+    unioned and (when `segmenter` is provided) zoomed local BiRefNet refines outstretched limbs.
+    IDs in `forced_exclude_ids` are skipped from rescue (keeping background persons in background).
     """
     h, w = image_rgb.shape[:2]
     merged = np.clip(np.asarray(subject_alpha, dtype=np.float32), 0.0, 1.0).copy()
     if not person_instances:
         return merged, {"persons_checked": 0, "partially_cut_rescued": 0, "local_crops_run": 0}
 
+    inc_ids = set(forced_include_ids or ())
+    exc_ids = set(forced_exclude_ids or ()) - inc_ids
     base_bin = merged >= 0.45
     rescue_boxes: list[list[int]] = []
     rescued_details: list[dict[str, Any]] = []
+    excluded_by_guidance = 0
 
-    for inst in person_instances:
+    for idx_1based, inst in enumerate(person_instances, start=1):
         p_bin = inst.mask_prob >= 0.45
         p_area = int(np.count_nonzero(p_bin))
         if p_area <= 0:
             continue
         ov = float(np.count_nonzero(p_bin & base_bin)) / float(p_area)
-        if min_overlap <= ov < complete_overlap:
+        if idx_1based in exc_ids:
+            excluded_by_guidance += 1
+            continue
+        forced_in = idx_1based in inc_ids and ov < complete_overlap
+        if forced_in or (min_overlap <= ov < complete_overlap):
             # 1. Union soft instance mask immediately so torso/head are guaranteed in same layer
             soft_inst = np.clip((inst.mask_prob - 0.25) / 0.50, 0.0, 1.0).astype(np.float32)
             merged = np.maximum(merged, soft_inst)
@@ -336,15 +551,18 @@ def complete_subject_alpha_with_persons(
             pad_b = max(40, int(round(ref_dim * (0.38 if bot_fg < 0.35 else 0.18))))
             rescue_boxes.append([max(0, x0 - pad_l), max(0, y0 - pad_t), min(w, x1 + pad_r), min(h, y1 + pad_b)])
             rescued_details.append({
+                "box_id": idx_1based,
                 "bbox_xyxy": list(inst.bbox_xyxy),
                 "score": round(inst.score, 3),
                 "initial_overlap": round(ov, 3),
+                "trigger": "guided_include" if forced_in and ov < min_overlap else "partial_overlap",
             })
 
     if not rescue_boxes:
         return merged, {
             "persons_checked": len(person_instances),
             "partially_cut_rescued": 0,
+            "excluded_by_guidance": excluded_by_guidance,
             "local_crops_run": 0,
         }
 
@@ -406,22 +624,9 @@ def complete_subject_alpha_with_persons(
                         keep_dil = cv2.dilate(keep.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
                         loc_clean = np.where(keep_dil, loc_alpha, 0.0).astype(np.float32)
 
-                        # Smoothly taper local rescue along interior crop boundaries so
-                        # no hard rectangular seam can ever appear in subject_alpha
-                        ch, cw = loc_clean.shape[:2]
-                        taper_x = max(12, min(36, int(round(cw * 0.06))))
-                        taper_y = max(12, min(36, int(round(ch * 0.06))))
-                        wx = np.ones((cw,), dtype=np.float32)
-                        wy = np.ones((ch,), dtype=np.float32)
-                        if cx0 > 0 and taper_x < cw:
-                            wx[:taper_x] = np.linspace(0.0, 1.0, taper_x, dtype=np.float32)
-                        if cx1 < w and taper_x < cw:
-                            wx[-taper_x:] = np.linspace(1.0, 0.0, taper_x, dtype=np.float32)
-                        if cy0 > 0 and taper_y < ch:
-                            wy[:taper_y] = np.linspace(0.0, 1.0, taper_y, dtype=np.float32)
-                        if cy1 < h and taper_y < ch:
-                            wy[-taper_y:] = np.linspace(1.0, 0.0, taper_y, dtype=np.float32)
-                        loc_clean *= wy[:, None] * wx[None, :]
+                        loc_clean = _taper_crop_alpha_borders(
+                            loc_clean, cx0=cx0, cy0=cy0, cx1=cx1, cy1=cy1, canvas_w=w, canvas_h=h
+                        )
 
                         merged[cy0:cy1, cx0:cx1] = np.maximum(merged[cy0:cy1, cx0:cx1], loc_clean)
         finally:
@@ -430,6 +635,7 @@ def complete_subject_alpha_with_persons(
     return np.clip(merged, 0.0, 1.0).astype(np.float32), {
         "persons_checked": len(person_instances),
         "partially_cut_rescued": len(rescued_details),
+        "excluded_by_guidance": excluded_by_guidance,
         "local_crops_run": local_crops_run,
         "rescued_persons": rescued_details,
     }

@@ -1077,6 +1077,7 @@ class PosterLabController:
         enable_title_shadow: bool,
         webgl_use_bokeh: bool,
         preferred_clean_scope: str,
+        vision_assist_mode: str = "off",
     ):
         poster = self._resolve_poster(uploaded_path, selected_asset_id)
         self.pipeline.unload_models()
@@ -1113,11 +1114,14 @@ class PosterLabController:
                 self._last_clean_dir = clean_dir
                 source_note = "自动串联完成去字底图后执行景深建层"
 
+        from poster_engine.layers.vision_assist import VisionAssistConfig
+
         cfg = LiveActionDepthConfig(
             scene_mode=scene_mode,  # type: ignore[arg-type]
             depth_model=depth_model,  # type: ignore[arg-type]
             device="auto",
             enable_subject_guidance=bool(enable_subject),
+            vision_assist=VisionAssistConfig(mode=vision_assist_mode),  # type: ignore[arg-type]
             num_spatial_layers=int(num_layers),
             max_shift_ratio=float(max_shift_ratio),
             enable_optical_bokeh=bool(enable_bokeh),
@@ -1129,7 +1133,9 @@ class PosterLabController:
             auto_unload=True,
         )
         try:
-            res = self.live_depth_engine.process_from_dirs(clean_dir, title_dir=title_dir, cfg=cfg)
+            res = self.live_depth_engine.process_from_dirs(
+                clean_dir, title_dir=title_dir, cfg=cfg, task_id=poster.asset_id
+            )
         except Exception as exc:
             raise gr.Error(f"真人影视景深构建失败：{exc}") from exc
 
@@ -1238,7 +1244,11 @@ class PosterLabController:
         root = default_outputs_root()
         choices: list[tuple[str, str]] = []
         seen: set[str] = set()
-        for base in (root / "live_action_depth_validation", root / "live_action_depth"):
+        for base in (
+            root / "live_action_depth_vision_test",
+            root / "live_action_depth_validation",
+            root / "live_action_depth",
+        ):
             if not base.is_dir():
                 continue
             for sub in sorted(base.iterdir()):
@@ -1703,6 +1713,15 @@ def create_poster_lab_app(dataset_dir: Optional[Path] = None) -> gr.Blocks:
                         with gr.Row():
                             ld_subject_cb = gr.Checkbox(label="BiRefNet 整体前景主体保护", value=True)
                             ld_shadow_cb = gr.Checkbox(label="标题悬浮微投影", value=False)
+                        ld_vision_assist = gr.Radio(
+                            label="DeepSeek 视觉漏人补查辅助（可选，512px low-detail 单次调用 + 缓存复用）",
+                            choices=[
+                                ("关闭（纯本地）", "off"),
+                                ("省成本模式（仅本地异常触发）", "cost_saver"),
+                                ("逐图辅助模式（每图统一检查一次）", "per_image"),
+                            ],
+                            value="off",
+                        )
 
                         gr.Markdown("#### 分层虚化控制（艺术强度参数，非真实镜头光圈）")
                         with gr.Row():
@@ -1758,6 +1777,7 @@ def create_poster_lab_app(dataset_dir: Optional[Path] = None) -> gr.Blocks:
                         ld_shadow_cb,
                         ld_webgl_bokeh_cb,
                         ld_clean_scope,
+                        ld_vision_assist,
                     ],
                     outputs=[
                         ld_webgl_out,

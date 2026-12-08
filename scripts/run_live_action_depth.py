@@ -36,6 +36,7 @@ from poster_engine.layers.live_action_depth import (
     LiveActionDepthEngine,
     find_existing_clean_scene_dir,
 )
+from poster_engine.layers.vision_assist import VisionAssistConfig
 
 
 def main() -> int:
@@ -68,6 +69,16 @@ def main() -> int:
     parser.add_argument("--no-title-shadow", action="store_true", help="关闭标题悬浮微投影")
     parser.add_argument("--rack-focus", action="store_true", help="额外渲染另一焦点的对比图（批量默认关闭以省算力）")
     parser.add_argument("--inpaint-backend", choices=("lama", "opencv_fast"), default="lama")
+    parser.add_argument(
+        "--vision-assist",
+        choices=("off", "cost_saver", "per_image"),
+        default="off",
+        help="可选 DeepSeek 视觉补查模式：off=纯本地，cost_saver=仅本地异常时调用，per_image=逐图辅助",
+    )
+    parser.add_argument("--vision-assist-model", default="deepseek-flash", help="DeepSeek 视觉模型名称")
+    parser.add_argument("--vision-assist-max-calls", type=int, default=20, help="单批调用次数上限")
+    parser.add_argument("--vision-assist-force", action="store_true", help="省成本模式下强制对本图触发一次视觉补查")
+    parser.add_argument("--task-id", default=None, help="图片任务 ID（用于视觉补查结果缓存复用）")
     parser.add_argument("--output-dir", type=Path, default=None)
     args = parser.parse_args()
 
@@ -107,12 +118,20 @@ def main() -> int:
     else:
         stem = clean_dir.name
 
+    va_cfg = VisionAssistConfig(
+        mode=args.vision_assist,
+        model=args.vision_assist_model,
+        max_batch_calls=int(args.vision_assist_max_calls),
+        force_call=bool(args.vision_assist_force),
+    )
+
     out_dir = args.output_dir or (default_outputs_root() / "live_action_depth" / stem)
     if args.preset == "anti_tear_debug":
         cfg = LiveActionDepthConfig.anti_tear_debug(
             device=args.device,
             depth_model=args.depth_model,
             inpaint_backend=args.inpaint_backend,
+            vision_assist=va_cfg,
         )
     else:
         cfg = LiveActionDepthConfig(
@@ -120,6 +139,7 @@ def main() -> int:
             depth_model=args.depth_model,
             device=args.device,
             enable_subject_guidance=not args.no_subject,
+            vision_assist=va_cfg,
             num_spatial_layers=args.layers,
             max_shift_ratio=args.max_shift_ratio,
             inpaint_backend=args.inpaint_backend,
@@ -132,7 +152,7 @@ def main() -> int:
         )
 
     engine = LiveActionDepthEngine(device=args.device)
-    res = engine.process_from_dirs(clean_dir, title_dir=title_dir, cfg=cfg)
+    res = engine.process_from_dirs(clean_dir, title_dir=title_dir, cfg=cfg, task_id=args.task_id)
     manifest = engine.export(
         out_dir,
         res,
@@ -145,6 +165,7 @@ def main() -> int:
                 "manifest": str(manifest),
                 "clean_dir": str(clean_dir),
                 "metrics": res.metrics,
+                "vision_assist": res.report.get("subject_meta", {}).get("vision_assist"),
             },
             ensure_ascii=False,
             indent=2,

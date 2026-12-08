@@ -56,6 +56,14 @@ from poster_engine.layers.subject_seg import (
     PersonInstance,
     PersonInstanceDetector,
     complete_subject_alpha_with_persons,
+    segment_missed_subject_regions,
+)
+from poster_engine.layers.vision_assist import (
+    DeepSeekVisionSubjectAuditor,
+    VisionAssistBudget,
+    VisionAssistConfig,
+    VisionAssistMode,
+    VisionAuditDecision,
 )
 from poster_engine.layers.text_first import (
     TextSeparationResult,
@@ -74,6 +82,7 @@ __all__ = [
     "DEFAULT_TEXT_STROKE_WEIGHTS",
     "BiRefNetSubjectSegmenter",
     "BokehShape",
+    "DeepSeekVisionSubjectAuditor",
     "DepthModelChoice",
     "InpaintBackend",
     "LDIDepthLayeredReconstructor",
@@ -99,6 +108,10 @@ __all__ = [
     "SceneMode",
     "TextSeparationResult",
     "TextStrokeNet",
+    "VisionAssistBudget",
+    "VisionAssistConfig",
+    "VisionAssistMode",
+    "VisionAuditDecision",
     "bridge_billing_block_boxes",
     "build_floating_title_shadow_rgba",
     "build_nontitle_removal_mask",
@@ -122,6 +135,7 @@ __all__ = [
     "normalize_raw_depth",
     "render_layered_cinema_bokeh",
     "run_seethrough_subprocess",
+    "segment_missed_subject_regions",
     "select_render_mode",
     "separate_text_first",
 ]

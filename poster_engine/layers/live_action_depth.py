@@ -71,10 +71,18 @@ from poster_engine.layers.reconstructor import _validate_birefnet_mask
 from poster_engine.layers.seethrough_backend import MultiLayerStack, ParallaxLayer
 from poster_engine.layers.subject_seg import (
     BiRefNetSubjectSegmenter,
+    PersonInstance,
     PersonInstanceDetector,
     complete_subject_alpha_with_persons,
+    segment_missed_subject_regions,
 )
 from poster_engine.layers.text_matting import _guided_filter_1ch
+from poster_engine.layers.vision_assist import (
+    DeepSeekVisionSubjectAuditor,
+    VisionAssistBudget,
+    VisionAssistConfig,
+    VisionAssistMode,
+)
 
 DepthModelChoice = Literal["da3_small", "da2_small"]
 BokehShape = Literal["disc", "hexagon"]
@@ -93,6 +101,7 @@ class LiveActionDepthConfig:
     # Subject-guided depth refinement
     enable_subject_guidance: bool = True
     enable_person_completeness_guard: bool = True  # rescues partially-cut heads/torsos/arms via Mask R-CNN + zoomed BiRefNet
+    vision_assist: VisionAssistConfig = field(default_factory=VisionAssistConfig)  # optional DeepSeek Vision audit (off by default)
     subject_depth_coherence: float = 0.42
     subject_depth_separation: float = 0.08
 
@@ -147,6 +156,7 @@ class LiveActionDepthConfig:
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["title_shadow_offset_px"] = list(self.title_shadow_offset_px)
+        d["vision_assist"] = self.vision_assist.to_dict()
         return d
 
 
@@ -845,9 +855,14 @@ class LiveActionDepthEngine:
         subtitle_rgba: Optional[np.ndarray] = None,
         cfg: Optional[LiveActionDepthConfig] = None,
         source_path: Optional[str] = None,
+        task_id: Optional[str] = None,
+        vision_auditor: Optional[DeepSeekVisionSubjectAuditor] = None,
+        vision_budget: Optional[VisionAssistBudget] = None,
         precomputed_raw_depth: Optional[np.ndarray] = None,
         precomputed_near_is_larger: bool = True,
         precomputed_subject_alpha: Optional[np.ndarray] = None,
+        precomputed_person_instances: Optional[list[PersonInstance]] = None,
+        local_segmenter: Optional[Any] = None,
     ) -> LiveActionDepthResult:
         """Build Track 1 live-action depth stack + optical Bokeh strictly from `clean_scene_rgb`."""
         started = time.perf_counter()
@@ -881,20 +896,26 @@ class LiveActionDepthEngine:
 
         norm_closeness = normalize_raw_depth(raw_depth, near_is_larger=near_is_larger)
 
-        # 2. Subject Segmentation on clean_scene_rgb (Mask R-CNN person completeness guard + BiRefNet_lite)
+        # 2. Subject Segmentation on clean_scene_rgb
+        # Flow: Local PersonInstanceDetector + Global BiRefNet -> [Optional DeepSeek Vision Audit]
+        # -> [Local Re-detection & Zoomed Fine Segmentation on missed regions]
+        # -> Person Completeness Rescue -> Validation with local fallback
         t_s = time.perf_counter()
         subject_alpha: Optional[np.ndarray] = None
         subject_meta: dict[str, Any] = {"enabled": cfg.enable_subject_guidance}
-        if precomputed_subject_alpha is not None:
+        if precomputed_subject_alpha is not None and precomputed_person_instances is None and cfg.vision_assist.mode == "off":
             cand_s = np.clip(np.asarray(precomputed_subject_alpha, dtype=np.float32), 0.0, 1.0)
             ok, reason = _validate_birefnet_mask(cand_s)
             subject_alpha = cand_s if ok else None
             subject_meta = {"backend": "precomputed", "valid": ok, "reject_reason": reason}
         elif cfg.enable_subject_guidance:
-            # Run lightweight Mask R-CNN v2 FIRST (~635 MiB) and unload before loading BiRefNet_lite ONCE
-            person_instances = []
+            # 2a. Local person instance detection FIRST (~642 MiB) and unload before loading BiRefNet_lite
+            person_instances: list[PersonInstance] = []
             person_det_meta: dict[str, Any] = {"skipped": True}
-            if cfg.scene_mode == "character" and cfg.enable_person_completeness_guard:
+            if precomputed_person_instances is not None:
+                person_instances = list(precomputed_person_instances)
+                person_det_meta = {"backend": "precomputed", "persons_detected": len(person_instances)}
+            elif cfg.scene_mode == "character" and cfg.enable_person_completeness_guard:
                 pdet = PersonInstanceDetector(device=cfg.device, max_side=1024, auto_unload=True)
                 try:
                     person_instances, person_det_meta = pdet.detect_persons(clean_scene_rgb)
@@ -902,33 +923,134 @@ class LiveActionDepthEngine:
                 finally:
                     pdet.unload()
 
-            seg = BiRefNetSubjectSegmenter(device=cfg.device, input_size=1024, auto_unload=False)
+            # 2b. Global BiRefNet_lite segmentation (or precomputed subject alpha for offline tests)
+            seg = (
+                local_segmenter
+                if local_segmenter is not None
+                else BiRefNetSubjectSegmenter(device=cfg.device, input_size=1024, auto_unload=False)
+            )
             try:
-                cand_s, s_meta = seg.predict_alpha(clean_scene_rgb, depth_closeness=norm_closeness)
-                peak_vram_all = max(peak_vram_all, float(s_meta.get("peak_vram_mb", 0.0)))
+                if precomputed_subject_alpha is not None:
+                    cand_s = np.clip(np.asarray(precomputed_subject_alpha, dtype=np.float32), 0.0, 1.0)
+                    s_meta: dict[str, Any] = {"backend": "precomputed", "peak_vram_mb": 0.0}
+                else:
+                    cand_s, s_meta = seg.predict_alpha(clean_scene_rgb, depth_closeness=norm_closeness)
+                    peak_vram_all = max(peak_vram_all, float(s_meta.get("peak_vram_mb", 0.0)))
+
                 ok, reason = _validate_birefnet_mask(cand_s)
+                cand_s_local_snapshot = cand_s.copy()
+                ok_local_snapshot = ok
+
+                # 2c. Optional DeepSeek Vision Subject Audit (standalone cloud module; off by default)
+                vision_audit_meta: dict[str, Any] = {"source": "skipped", "reason": "mode_off"}
+                missed_redet_meta: dict[str, Any] = {"skipped": True}
+                missed_seg_meta: dict[str, Any] = {"skipped": True}
+                forced_include_ids: set[int] = set()
+                forced_exclude_ids: set[int] = set()
+
+                if cfg.scene_mode == "character" and cfg.vision_assist.mode != "off":
+                    auditor = (
+                        vision_auditor
+                        if vision_auditor is not None
+                        else DeepSeekVisionSubjectAuditor(cfg.vision_assist, budget=vision_budget)
+                    )
+                    audit_dec = auditor.audit(
+                        clean_scene_rgb,
+                        cand_s,
+                        person_instances,
+                        subject_valid=ok,
+                        task_id=task_id,
+                    )
+                    vision_audit_meta = audit_dec.to_dict()
+                    forced_include_ids = set(audit_dec.include_box_ids)
+                    forced_exclude_ids = set(audit_dec.exclude_box_ids)
+
+                    # 2d. Local targeted re-detection & fine segmentation for regions missed by Mask R-CNN
+                    if audit_dec.missed_subject_boxes_xyxy:
+                        unresolved_boxes: list[tuple[int, int, int, int]] = []
+                        # Strict single-model 6 GB VRAM safety: unload BiRefNet before running local Mask R-CNN crops
+                        if precomputed_person_instances is None and hasattr(seg, "unload"):
+                            seg.unload()
+                            pdet_loc = PersonInstanceDetector(device=cfg.device, max_side=1024, auto_unload=True)
+                            try:
+                                new_persons, missed_redet_meta = pdet_loc.detect_persons_in_regions(
+                                    clean_scene_rgb,
+                                    audit_dec.missed_subject_boxes_xyxy,
+                                    score_threshold=0.25,
+                                )
+                                peak_vram_all = max(peak_vram_all, float(missed_redet_meta.get("peak_vram_mb", 0.0)))
+                            finally:
+                                pdet_loc.unload()
+                        else:
+                            new_persons = []
+                            missed_redet_meta = {"regions_checked": len(audit_dec.missed_subject_boxes_xyxy), "persons_found": 0, "skipped_precomputed": True}
+
+                        # Register newly detected persons & mark them for completeness rescue
+                        for np_inst in new_persons:
+                            person_instances.append(np_inst)
+                            forced_include_ids.add(len(person_instances))
+
+                        # Any missed box NOT covered by a newly detected local person gets local zoomed BiRefNet
+                        for rbox in audit_dec.missed_subject_boxes_xyxy:
+                            rx0, ry0, rx1, ry1 = rbox
+                            r_area = max(1, (rx1 - rx0) * (ry1 - ry0))
+                            matched = False
+                            for np_inst in new_persons:
+                                bx0, by0, bx1, by1 = np_inst.bbox_xyxy
+                                inter = max(0, min(rx1, bx1) - max(rx0, bx0)) * max(0, min(ry1, by1) - max(ry0, by0))
+                                if (float(inter) / float(r_area)) >= 0.20:
+                                    matched = True
+                                    break
+                            if not matched:
+                                unresolved_boxes.append(rbox)
+
+                        if unresolved_boxes:
+                            cand_s, missed_seg_meta = segment_missed_subject_regions(
+                                clean_scene_rgb,
+                                cand_s,
+                                unresolved_boxes,
+                                segmenter=seg,
+                            )
+                            ok_after_missed, reason_after_missed = _validate_birefnet_mask(cand_s)
+                            if ok_after_missed:
+                                ok, reason = ok_after_missed, reason_after_missed
+
+                # 2e. Existing local person-completeness rescue (with optional guided include/exclude)
                 rescue_meta: dict[str, Any] = {"skipped": True}
-                if ok and person_instances:
+                if (ok or forced_include_ids) and person_instances and cfg.enable_person_completeness_guard:
                     cand_s, rescue_meta = complete_subject_alpha_with_persons(
                         clean_scene_rgb,
                         cand_s,
                         person_instances,
                         segmenter=seg,
+                        forced_include_ids=forced_include_ids or None,
+                        forced_exclude_ids=forced_exclude_ids or None,
                     )
-                    # Re-validate after rescue to guarantee we didn't turn into a whole-canvas grab
+                    # Re-validate after rescue; fall back to clean local snapshot if rescue over-grabbed canvas
                     ok_post, reason_post = _validate_birefnet_mask(cand_s)
-                    if not ok_post:
+                    if ok_post:
+                        ok, reason = True, None
+                    elif ok_local_snapshot:
+                        cand_s = cand_s_local_snapshot
+                        ok, reason = True, None
+                        rescue_meta["reverted_to_local_snapshot"] = reason_post
+                    else:
                         ok, reason = ok_post, f"post_rescue_{reason_post}"
+
                 subject_alpha = cand_s if ok else None
                 subject_meta = {
                     **s_meta,
                     "valid": ok,
                     "reject_reason": reason,
                     "person_detector": person_det_meta,
+                    "vision_assist": vision_audit_meta,
+                    "missed_region_redetection": missed_redet_meta,
+                    "missed_region_segmentation": missed_seg_meta,
                     "person_completeness_rescue": rescue_meta,
                 }
             finally:
-                seg.unload()
+                if hasattr(seg, "unload"):
+                    seg.unload()
         subject_ms = (time.perf_counter() - t_s) * 1000.0
 
         # 3. Subject-Guided Continuous Depth Refinement
@@ -1284,6 +1406,9 @@ class LiveActionDepthEngine:
         *,
         title_dir: Optional[Path] = None,
         cfg: Optional[LiveActionDepthConfig] = None,
+        task_id: Optional[str] = None,
+        vision_auditor: Optional[DeepSeekVisionSubjectAuditor] = None,
+        vision_budget: Optional[VisionAssistBudget] = None,
     ) -> LiveActionDepthResult:
         """Load `clean_scene.png` (and optional `title_rgba.png` / `subtitle_rgba.png`) from directories."""
         clean_path = clean_dir / "clean_scene.png"
@@ -1323,6 +1448,9 @@ class LiveActionDepthEngine:
             subtitle_rgba=subtitle_rgba,
             cfg=cfg,
             source_path=str(clean_path),
+            task_id=task_id or clean_dir.name,
+            vision_auditor=vision_auditor,
+            vision_budget=vision_budget,
         )
 
     @staticmethod

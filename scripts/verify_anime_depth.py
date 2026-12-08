@@ -31,9 +31,15 @@ from poster_engine.io_utils import read_image_rgb, write_image_rgb
 from poster_engine.lab.app import PosterLabController
 from poster_engine.lab.multilayer_webgl import render_multilayer_parallax_view
 from poster_engine.layers.anime_depth import AnimeDepthConfig, AnimeDepthEngine
-from poster_engine.layers.clean_scene import CleanSceneConfig, PosterCleanSceneEngine, find_existing_title_dir
+from poster_engine.layers.clean_scene import (
+    CleanSceneConfig,
+    PosterCleanSceneEngine,
+    find_existing_title_dir,
+    should_reuse_clean_scene_cache,
+)
 from poster_engine.layers.live_action_depth import find_existing_clean_scene_dir
 from poster_engine.layers.seethrough_backend import MultiLayerStack
+from poster_engine.layers.vision_assist import VisionAssistBudget, VisionAssistConfig
 from poster_engine.typography.title_engine import MovieTitleEngine
 
 ANIME_BENCHMARKS = [
@@ -46,21 +52,17 @@ ANIME_BENCHMARKS = [
 ]
 
 
-def _ensure_clean_scene(aid: str, ds: PosterDataset, *, title_audit_mode: str = "cost_saver") -> Path:
-    from poster_engine.layers.vision_assist import VisionAssistConfig
-
+def _ensure_clean_scene(
+    aid: str,
+    ds: PosterDataset,
+    *,
+    title_audit_mode: str = "cost_saver",
+    vision_budget: VisionAssistBudget | None = None,
+    task_id: str | None = None,
+) -> Path:
     clean_dir = find_existing_clean_scene_dir(aid, preferred_scope="all_text")
-    if clean_dir is not None and title_audit_mode != "off":
-        cm_p = clean_dir / "clean_scene_manifest.json"
-        has_title = False
-        if cm_p.is_file():
-            try:
-                td_s = json.loads(cm_p.read_text(encoding="utf-8")).get("title_dir")
-                has_title = bool(td_s and (Path(td_s) / "title_rgba.png").is_file())
-            except Exception:
-                has_title = False
-        if not has_title:
-            clean_dir = None
+    if not should_reuse_clean_scene_cache(clean_dir, title_audit_mode):
+        clean_dir = None
 
     if clean_dir is not None:
         return clean_dir
@@ -78,7 +80,11 @@ def _ensure_clean_scene(aid: str, ds: PosterDataset, *, title_audit_mode: str = 
             rgb = read_image_rgb(rec.path)
             ta_cfg = VisionAssistConfig(mode=title_audit_mode, domain="anime")  # type: ignore[arg-type]
             cs_res, t_res, ta_meta = cs_engine.clean_poster_with_title_audit(
-                rgb, cfg=cs_cfg, title_audit_cfg=ta_cfg, task_id=f"{aid}_title_v1"
+                rgb,
+                cfg=cs_cfg,
+                title_audit_cfg=ta_cfg,
+                task_id=task_id or aid,
+                vision_budget=vision_budget,
             )
             if ta_meta.get("rescued"):
                 print(
@@ -103,12 +109,13 @@ def main() -> int:
     out_root.mkdir(parents=True, exist_ok=True)
 
     engine = AnimeDepthEngine(device="cuda")
+    shared_budget = VisionAssistBudget(max_calls=20, max_calls_per_image=1)
     summary: dict[str, dict] = {}
 
     for aid, expected_style in ANIME_BENCHMARKS:
-        clean_dir = _ensure_clean_scene(aid, ds)
+        clean_dir = _ensure_clean_scene(aid, ds, vision_budget=shared_budget, task_id=aid)
         cfg = AnimeDepthConfig.anti_tear_debug(device="cuda")
-        res = engine.process_from_dirs(clean_dir, cfg=cfg, task_id=f"{aid}_track2_v1")
+        res = engine.process_from_dirs(clean_dir, cfg=cfg, task_id=aid, vision_budget=shared_budget)
         exp_dir = out_root / aid
         engine.export(exp_dir, res, clean_scene_path=clean_dir / "clean_scene.png")
 
@@ -171,6 +178,7 @@ def main() -> int:
 
     engine.unload_gpu_models()
     report_path = out_root / "benchmark_report.json"
+    summary["_vision_budget"] = shared_budget.to_dict()
     report_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"\nSaved Track 2 Anime Multiplane Verification report to: {report_path}")
     return 0

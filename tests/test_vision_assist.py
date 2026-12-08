@@ -358,6 +358,263 @@ class TestVisionAssistModule(unittest.TestCase):
             assert parsed_bad is not None
             self.assertEqual(parsed_bad.title_boxes_xyxy, [])
 
+    def test_live_action_unified_fallback_reverts_bad_missed_region_without_persons(self) -> None:
+        h, w = 300, 240
+        img = np.full((h, w, 3), (30, 35, 55), dtype=np.uint8)
+        subj_local = np.zeros((h, w), dtype=np.float32)
+        subj_local[60:240, 70:170] = 1.0  # valid local subject (~25% area)
+        raw_d = np.full((h, w), 0.2, dtype=np.float32)
+        raw_d[60:240, 70:170] = 0.8
+
+        # Segmenter returns ~85% crop fill (passes per-crop <=0.90 sanity) across two large missed boxes
+        # so the combined union exceeds the global _validate_birefnet_mask coverage cap (>86%)!
+        class _FakeOvergrabSeg:
+            auto_unload = True
+
+            def predict_alpha(self, crop_rgb: np.ndarray, depth_closeness=None):
+                ch, cw = crop_rgb.shape[:2]
+                m = np.ones((ch, cw), dtype=np.float32)
+                m[: max(1, ch // 8), :] = 0.0
+                return m, {"mock": "overgrab_87pct"}
+
+            def unload(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            def _post_big_missed(url, headers, payload, timeout):
+                return 200, {
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "include_box_ids": [],
+                                        "exclude_box_ids": [],
+                                        # Two large boxes covering left/right halves whose combined alpha exceeds global cap
+                                        "missed_subject_boxes": [[0, 0, 560, 1000], [440, 0, 1000, 1000]],
+                                    }
+                                )
+                            },
+                        }
+                    ]
+                }
+
+            va_cfg = VisionAssistConfig(mode="per_image", api_key="k", cache_dir=tmp)
+            auditor = DeepSeekVisionSubjectAuditor(va_cfg, http_post=_post_big_missed)
+            cfg = LiveActionDepthConfig.anti_tear_debug(
+                device="cpu",
+                inpaint_backend="opencv_fast",
+                vision_assist=va_cfg,
+                enable_person_completeness_guard=False,
+            )
+            engine = LiveActionDepthEngine(device="cpu")
+            res = engine.process_clean_scene(
+                img,
+                cfg=cfg,
+                task_id="revert_without_persons",
+                vision_auditor=auditor,
+                precomputed_raw_depth=raw_d,
+                precomputed_near_is_larger=True,
+                precomputed_subject_alpha=subj_local,
+                precomputed_person_instances=[],
+                local_segmenter=_FakeOvergrabSeg(),
+            )
+            assert res.subject_alpha is not None
+            # Must immediately revert to the valid local snapshot rather than keeping the corrupted over-grab
+            self.assertTrue(np.allclose(res.subject_alpha, subj_local, atol=1e-4))
+            self.assertTrue(res.report["subject_meta"].get("vision_assist_reverted"))
+
+    def test_merge_title_extraction_with_rescue_accepts_per_role_without_regressing_local_title(self) -> None:
+        from poster_engine.layers.clean_scene import merge_title_extraction_with_rescue
+        from poster_engine.typography.title_engine import TitleExtraction
+        from poster_engine.typography.title_locator import TitleRegion
+
+        h, w = 200, 200
+        overlay = np.zeros((h, w, 3), dtype=np.uint8)
+
+        # Local extraction: intact main title (10% area), missing subtitle (0%)
+        loc_title = np.zeros((h, w, 4), dtype=np.uint8)
+        loc_title[40:80, 50:150] = [255, 255, 255, 255]  # 4000 px = 10%
+        loc_sub = np.zeros((h, w, 4), dtype=np.uint8)
+        local_res = TitleExtraction(
+            [TitleRegion("title", "LOCAL TITLE", (50, 40, 150, 80))],
+            {"title": loc_title, "subtitle": loc_sub, "combined": loc_title.copy()},
+            overlay,
+            {"alignment": [{"role": "title", "local_ocr": []}]},
+        )
+
+        # Case A: rescued title DROPS 50% of local title strokes, while rescued subtitle recovers missing subtitle
+        res_title_bad = np.zeros((h, w, 4), dtype=np.uint8)
+        res_title_bad[40:80, 100:150] = [255, 255, 255, 255]  # only half of local title!
+        res_sub_good = np.zeros((h, w, 4), dtype=np.uint8)
+        res_sub_good[95:115, 60:140] = [255, 80, 80, 255]  # 1600 px = 4%
+        rescued_a = TitleExtraction(
+            [
+                TitleRegion("title", "[guided:title]", (100, 40, 150, 80)),
+                TitleRegion("subtitle", "[guided:subtitle]", (60, 95, 140, 115)),
+            ],
+            {"title": res_title_bad, "subtitle": res_sub_good, "combined": np.maximum(res_title_bad, res_sub_good)},
+            overlay,
+            {"alignment": [{"role": "title", "local_ocr": []}, {"role": "subtitle", "local_ocr": []}]},
+        )
+        merged_a, info_a = merge_title_extraction_with_rescue(local_res, rescued_a)
+        assert merged_a is not None
+        self.assertTrue(info_a["rescued"])
+        self.assertEqual(info_a["accepted_roles"], ["subtitle"])
+        self.assertEqual(info_a["kept_local_roles"], ["title"])
+        # Original local title pixels MUST remain 100% intact (never replaced by degraded rescue)
+        self.assertTrue(np.array_equal(merged_a.layers["title"], loc_title))
+        # Rescued subtitle accepted cleanly
+        self.assertTrue(np.array_equal(merged_a.layers["subtitle"], res_sub_good))
+
+        # Case B: rescued blows up into artwork (>45% title, >25% subtitle) -> rejected, local kept untouched
+        res_huge_t = np.full((h, w, 4), 255, dtype=np.uint8)
+        res_huge_s = np.zeros((h, w, 4), dtype=np.uint8)
+        res_huge_s[0:120, 0:200] = 255  # 60% > 25%
+        rescued_b = TitleExtraction(
+            [],
+            {"title": res_huge_t, "subtitle": res_huge_s, "combined": res_huge_t},
+            overlay,
+            {"alignment": []},
+        )
+        merged_b, info_b = merge_title_extraction_with_rescue(local_res, rescued_b)
+        self.assertFalse(info_b["rescued"])
+        self.assertIs(merged_b, local_res)
+
+        # Case C: local_res is None -> accepts valid title, rejects out-of-bounds subtitle
+        rescued_c = TitleExtraction(
+            [TitleRegion("title", "[guided:title]", (50, 40, 150, 80))],
+            {"title": loc_title, "subtitle": res_huge_s, "combined": loc_title},
+            overlay,
+            {"alignment": [{"role": "title", "local_ocr": []}]},
+        )
+        merged_c, info_c = merge_title_extraction_with_rescue(None, rescued_c)
+        assert merged_c is not None
+        self.assertTrue(info_c["rescued"])
+        self.assertEqual(info_c["accepted_roles"], ["title"])
+        self.assertEqual(int(np.count_nonzero(merged_c.layers["subtitle"][:, :, 3] > 0)), 0)
+
+    def test_guided_box_nontitle_exclusions_filters_credits_dates_and_studios(self) -> None:
+        from poster_engine.typography.title_engine import detect_guided_box_nontitle_exclusions
+
+        region_box = (100, 300, 700, 520)
+        ocr_items = [
+            ("AVENGERS", (130, 340, 670, 460)),  # main title -> MUST stay kept
+            ("MARVEL", (240, 305, 360, 330)),  # studio brand -> MUST exclude
+            ("STUDIOS", (368, 305, 490, 330)),  # same studio line -> MUST exclude
+            ("DIRECTED BY RUSSO", (180, 485, 520, 510)),  # director credit -> MUST exclude
+            ("ONLY IN THEATERS MAY 5", (210, 525, 560, 548)),  # promo date -> MUST exclude
+        ]
+        rows, rejected = detect_guided_box_nontitle_exclusions("title", region_box, ocr_items, (1000, 800))
+        by_text = {r["text"]: r["excluded"] for r in rows}
+        self.assertFalse(by_text["AVENGERS"])
+        self.assertTrue(by_text["MARVEL"])
+        self.assertTrue(by_text["STUDIOS"])
+        self.assertTrue(by_text["DIRECTED BY RUSSO"])
+        self.assertTrue(by_text["ONLY IN THEATERS MAY 5"])
+        self.assertEqual(len(rejected), 4)
+
+    def test_shared_vision_budget_enforces_per_image_cap_and_tracks_tokens(self) -> None:
+        img, subj, persons = self._sample_scene()
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = {"title": 0, "subject": 0}
+
+            def _post_title(url, headers, payload, timeout):
+                calls["title"] += 1
+                return 200, {
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "content": json.dumps(
+                                    {"title_split_ok": False, "issue": "missing", "title_boxes": [[100, 100, 900, 250]], "subtitle_boxes": []}
+                                )
+                            },
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 110, "completion_tokens": 25, "total_tokens": 135},
+                }
+
+            def _post_subject(url, headers, payload, timeout):
+                calls["subject"] += 1
+                return 200, {
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "content": json.dumps({"include_box_ids": [2], "exclude_box_ids": [], "missed_subject_boxes": []})
+                            },
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 120, "completion_tokens": 15, "total_tokens": 135},
+                }
+
+            # 1. Shared budget with max_calls_per_image=1: title runs first, subject is blocked on same poster!
+            budget1 = VisionAssistBudget(max_calls=10, max_calls_per_image=1)
+            cfg = VisionAssistConfig(mode="per_image", api_key="k", cache_dir=tmp)
+            t_auditor = DeepSeekVisionTitleAuditor(cfg, budget=budget1, http_post=_post_title)
+            s_auditor = DeepSeekVisionSubjectAuditor(cfg, budget=budget1, http_post=_post_subject)
+
+            dt = t_auditor.audit(img, local_title_ok=False, task_id="shared_poster_1")
+            ds = s_auditor.audit(img, subj, persons, subject_valid=True, task_id="shared_poster_1")
+            self.assertEqual(dt.source, "api")
+            self.assertEqual(ds.source, "skipped")
+            self.assertEqual(ds.reason, "per_image_call_limit_reached_1")
+            self.assertEqual(calls, {"title": 1, "subject": 0})
+            self.assertEqual(budget1.calls_used, 1)
+            self.assertEqual(budget1.total_tokens, 135)
+            self.assertEqual(budget1.to_dict()["per_image_calls"], {"shared_poster_1": 1})
+
+            # 2. Shared budget with max_calls_per_image=2: both title & subject allowed, tokens summed
+            budget2 = VisionAssistBudget(max_calls=10, max_calls_per_image=2)
+            t_auditor2 = DeepSeekVisionTitleAuditor(cfg, budget=budget2, http_post=_post_title)
+            s_auditor2 = DeepSeekVisionSubjectAuditor(cfg, budget=budget2, http_post=_post_subject)
+
+            dt2 = t_auditor2.audit(img, local_title_ok=False, task_id="shared_poster_2")
+            ds2 = s_auditor2.audit(img, subj, persons, subject_valid=True, task_id="shared_poster_2")
+            self.assertEqual(dt2.source, "api")
+            self.assertEqual(ds2.source, "api")
+            self.assertEqual(budget2.calls_used, 2)
+            self.assertEqual(budget2.prompt_tokens, 230)
+            self.assertEqual(budget2.completion_tokens, 40)
+            self.assertEqual(budget2.total_tokens, 270)
+
+    def test_should_reuse_clean_scene_cache_unifies_per_image_vs_cost_saver(self) -> None:
+        from poster_engine.layers.clean_scene import should_reuse_clean_scene_cache
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Clean dir WITH a valid linked title_rgba.png
+            title_dir = root / "title_ok"
+            title_dir.mkdir()
+            (title_dir / "title_rgba.png").write_bytes(b"fake_png")
+            clean_with_title = root / "clean_ok"
+            clean_with_title.mkdir()
+            (clean_with_title / "clean_scene_manifest.json").write_text(
+                json.dumps({"title_dir": str(title_dir)}), encoding="utf-8"
+            )
+
+            # Clean dir WITHOUT a linked title
+            clean_no_title = root / "clean_no_title"
+            clean_no_title.mkdir()
+            (clean_no_title / "clean_scene_manifest.json").write_text(
+                json.dumps({"title_dir": None}), encoding="utf-8"
+            )
+
+            # per_image MUST NEVER reuse existing clean_dir (always executes title audit, matching Lab & CLI)
+            self.assertFalse(should_reuse_clean_scene_cache(clean_with_title, "per_image"))
+            self.assertFalse(should_reuse_clean_scene_cache(clean_no_title, "per_image"))
+
+            # cost_saver reuses ONLY when linked title_rgba.png exists
+            self.assertTrue(should_reuse_clean_scene_cache(clean_with_title, "cost_saver"))
+            self.assertFalse(should_reuse_clean_scene_cache(clean_no_title, "cost_saver"))
+
+            # off always reuses if clean_dir exists
+            self.assertTrue(should_reuse_clean_scene_cache(clean_with_title, "off"))
+            self.assertTrue(should_reuse_clean_scene_cache(clean_no_title, "off"))
+            self.assertFalse(should_reuse_clean_scene_cache(None, "off"))
+
 
 if __name__ == "__main__":
     unittest.main()

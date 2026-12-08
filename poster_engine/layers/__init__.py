@@ -20,6 +20,8 @@ from poster_engine.layers.clean_scene import (
     cluster_mask_regions,
     find_existing_title_dir,
     match_local_film_grain,
+    merge_title_extraction_with_rescue,
+    should_reuse_clean_scene_cache,
 )
 from poster_engine.layers.diagnostics import (
     RecompositionDiagnostics,
@@ -151,6 +153,7 @@ __all__ = [
     "load_seethrough_psd",
     "make_bokeh_kernel",
     "match_local_film_grain",
+    "merge_title_extraction_with_rescue",
     "normalize_raw_depth",
     "refine_anime_cel_alpha",
     "render_layered_cinema_bokeh",
@@ -158,4 +161,5 @@ __all__ = [
     "segment_missed_subject_regions",
     "select_render_mode",
     "separate_text_first",
+    "should_reuse_clean_scene_cache",
 ]

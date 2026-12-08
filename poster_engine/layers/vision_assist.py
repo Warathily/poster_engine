@@ -127,21 +127,69 @@ class VisionAssistConfig:
 
 @dataclass
 class VisionAssistBudget:
-    """Shared batch budget tracker capping total cloud API calls per batch."""
+    """Shared budget tracker across title & subject audits (batch cap, per-image cap, token usage).
+
+    By default `max_calls_per_image=1` enforces at most 1 cloud call per poster across BOTH
+    title audit and subject audit (prioritizing title rescue first, since clean-scene title
+    extraction runs before depth/subject layering). Pass `max_calls_per_image=2` to allow
+    both stages to call once on the same poster.
+    """
 
     max_calls: int = 20
+    max_calls_per_image: int = 1
     calls_used: int = 0
+    per_image_calls: dict[str, int] = field(default_factory=dict)
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
 
-    def can_spend(self) -> bool:
-        return self.max_calls < 0 or self.calls_used < self.max_calls
+    def can_spend(self, image_key: Optional[str] = None) -> bool:
+        if self.max_calls >= 0 and self.calls_used >= self.max_calls:
+            return False
+        if image_key and self.max_calls_per_image >= 0:
+            if self.per_image_calls.get(image_key, 0) >= self.max_calls_per_image:
+                return False
+        return True
 
-    def spend(self) -> None:
+    def deny_reason(self, image_key: Optional[str] = None) -> str:
+        if self.max_calls >= 0 and self.calls_used >= self.max_calls:
+            return f"batch_call_limit_reached_{self.max_calls}"
+        if image_key and self.max_calls_per_image >= 0:
+            if self.per_image_calls.get(image_key, 0) >= self.max_calls_per_image:
+                return f"per_image_call_limit_reached_{self.max_calls_per_image}"
+        return "budget_available"
+
+    def spend(self, image_key: Optional[str] = None) -> None:
         self.calls_used += 1
+        if image_key:
+            self.per_image_calls[image_key] = self.per_image_calls.get(image_key, 0) + 1
+
+    def record_usage(self, usage: Optional[dict[str, Any]]) -> None:
+        if not isinstance(usage, dict):
+            return
+        pt = int(usage.get("prompt_tokens") or 0)
+        ct = int(usage.get("completion_tokens") or 0)
+        tt = int(usage.get("total_tokens") or (pt + ct))
+        self.prompt_tokens += pt
+        self.completion_tokens += ct
+        self.total_tokens += tt
 
     def remaining(self) -> Optional[int]:
         if self.max_calls < 0:
             return None
         return max(0, self.max_calls - self.calls_used)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "max_calls": self.max_calls,
+            "max_calls_per_image": self.max_calls_per_image,
+            "calls_used": self.calls_used,
+            "remaining": self.remaining(),
+            "per_image_calls": dict(self.per_image_calls),
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "total_tokens": self.total_tokens,
+        }
 
 
 @dataclass
@@ -621,11 +669,11 @@ class DeepSeekVisionSubjectAuditor:
         if cached is not None:
             return cached
 
-        # 2. Check batch call limit
-        if not self.budget.can_spend():
+        # 2. Check unified batch + per-image call limit
+        if not self.budget.can_spend(image_key=resolved_tid):
             return VisionAuditDecision(
                 source="skipped",
-                reason=f"batch_call_limit_reached_{self.budget.max_calls}",
+                reason=self.budget.deny_reason(image_key=resolved_tid),
                 task_id=resolved_tid,
             )
 
@@ -658,7 +706,7 @@ class DeepSeekVisionSubjectAuditor:
         }
 
         t0 = time.perf_counter()
-        self.budget.spend()
+        self.budget.spend(image_key=resolved_tid)
         try:
             status_code, resp_body = self._http_post(url, headers, payload, float(self.cfg.timeout_s))
         except Exception as exc:
@@ -690,6 +738,7 @@ class DeepSeekVisionSubjectAuditor:
         first = choices[0] if isinstance(choices[0], dict) else {}
         finish_reason = str(first.get("finish_reason") or "")
         usage = dict(resp_body.get("usage", {})) if isinstance(resp_body.get("usage"), dict) else {}
+        self.budget.record_usage(usage)
 
         # Truncated output is discarded immediately per contract (no retry!)
         if finish_reason == "length":
@@ -1042,11 +1091,11 @@ class DeepSeekVisionTitleAuditor:
         if cached is not None:
             return cached
 
-        if not self.budget.can_spend():
+        if not self.budget.can_spend(image_key=resolved_tid):
             return TitleAuditDecision(
                 title_split_ok=local_title_ok,
                 source="skipped",
-                reason=f"batch_call_limit_reached_{self.budget.max_calls}",
+                reason=self.budget.deny_reason(image_key=resolved_tid),
                 task_id=resolved_tid,
             )
 
@@ -1073,7 +1122,7 @@ class DeepSeekVisionTitleAuditor:
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
 
         t0 = time.perf_counter()
-        self.budget.spend()
+        self.budget.spend(image_key=resolved_tid)
         try:
             status_code, resp_body = self._http_post(url, headers, payload, float(self.cfg.timeout_s))
         except Exception as exc:
@@ -1108,6 +1157,7 @@ class DeepSeekVisionTitleAuditor:
         first = choices[0] if isinstance(choices[0], dict) else {}
         finish_reason = str(first.get("finish_reason") or "")
         usage = dict(resp_body.get("usage", {})) if isinstance(resp_body.get("usage"), dict) else {}
+        self.budget.record_usage(usage)
         if finish_reason == "length":
             return TitleAuditDecision(
                 title_split_ok=local_title_ok,

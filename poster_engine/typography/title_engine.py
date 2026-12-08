@@ -7,7 +7,7 @@ import time
 import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import cv2
 import numpy as np
@@ -479,7 +479,13 @@ def classify_title_ocr_exclusions(
         inside_logo = x0 <= center_x < x1 and y0 <= center_y < y1
         non_title_label = any(
             pattern.search(raw_text)
-            for pattern in (_BILLING_KEYWORDS, _DIRECTOR_CAST_KEYWORDS, _PROMO_DATE_KEYWORDS, _STUDIO_BRAND_KEYWORDS)
+            for pattern in (
+                _BILLING_KEYWORDS,
+                _DIRECTOR_CAST_KEYWORDS,
+                _PROMO_DATE_KEYWORDS,
+                _STUDIO_BRAND_KEYWORDS,
+                _TAGLINE_SUBTITLE_KEYWORDS,
+            )
         )
         exclude = not belongs and (role == "subtitle" or not inside_logo or non_title_label)
         rows.append({
@@ -611,6 +617,85 @@ def classify_title_ocr_exclusions(
                     bridged.append(span)
         rejected.extend(bridged)
     return rows, matches, rejected, covered_text
+
+
+def detect_guided_box_nontitle_exclusions(
+    role: str,
+    region_box: tuple[int, int, int, int],
+    ocr_items: list[tuple[str, tuple[int, int, int, int]]],
+    image_shape: tuple[int, int],
+) -> tuple[list[dict[str, Any]], list[tuple[int, int, int, int]]]:
+    """Identify billing/credit/date/studio OCR boxes inside a cloud-guided title box.
+
+    Preserves the exact same "main title and visible subtitle only" boundary as
+    `classify_title_ocr_exclusions` without requiring a known ground-truth title string.
+    """
+    h, w = image_shape
+    x0, y0, x1, y1 = region_box
+    region_h = max(1, y1 - y0)
+    rows: list[dict[str, Any]] = []
+    label_excluded_boxes: list[tuple[int, int, int, int]] = []
+
+    for raw_text, box in ocr_items:
+        bx0, by0, bx1, by1 = box
+        bh = max(1, by1 - by0)
+        cx, cy = (bx0 + bx1) / 2.0, (by0 + by1) / 2.0
+        inside_box = x0 <= cx < x1 and y0 <= cy < y1
+        non_title_label = any(
+            pattern.search(raw_text)
+            for pattern in (
+                _BILLING_KEYWORDS,
+                _DIRECTOR_CAST_KEYWORDS,
+                _PROMO_DATE_KEYWORDS,
+                _STUDIO_BRAND_KEYWORDS,
+                _TAGLINE_SUBTITLE_KEYWORDS,
+            )
+        )
+        # Exclude explicit billing/cast/date/studio labels AND tiny text sitting outside the box core
+        is_tiny_outside = (not inside_box) and (bh <= region_h * 0.45)
+        exclude = bool(non_title_label or is_tiny_outside)
+        rows.append({
+            "text": raw_text,
+            "bbox_xyxy": box,
+            "non_title_label": non_title_label,
+            "excluded": exclude,
+        })
+        if non_title_label:
+            label_excluded_boxes.append(box)
+
+    # Propagate exclusion along the same horizontal small-text credit/studio line
+    if label_excluded_boxes:
+        for row in rows:
+            if row["excluded"]:
+                continue
+            bx0, by0, bx1, by1 = row["bbox_xyxy"]
+            bh = max(1, by1 - by0)
+            if bh > region_h * 0.40:
+                continue
+            bc_y = (by0 + by1) / 2.0
+            for ex0, ey0, ex1, ey1 in label_excluded_boxes:
+                eh = max(1, ey1 - ey0)
+                ec_y = (ey0 + ey1) / 2.0
+                h_gap = max(0, max(bx0 - ex1, ex0 - bx1))
+                if abs(bc_y - ec_y) <= eh * 0.45 and 0.5 <= bh / eh <= 1.8 and h_gap <= eh * 1.5:
+                    row["excluded"] = True
+                    row["excluded_by_label_line"] = True
+                    break
+
+    rejected: list[tuple[int, int, int, int]] = []
+    for row in rows:
+        if not row["excluded"]:
+            continue
+        bx0, by0, bx1, by1 = row["bbox_xyxy"]
+        if role == "title" and (row.get("non_title_label") or row.get("excluded_by_label_line")):
+            pad_ex = max(4, round((by1 - by0) * 0.14))
+            rejected.append((max(0, bx0 - pad_ex), max(0, by0 - pad_ex), min(w, bx1 + pad_ex), min(h, by1 + pad_ex)))
+        else:
+            rejected.append((bx0, by0, bx1, by1))
+        row.pop("non_title_label", None)
+    for row in rows:
+        row.pop("non_title_label", None)
+    return rows, rejected
 
 
 class MovieTitleEngine:
@@ -901,13 +986,66 @@ class MovieTitleEngine:
         if not regions:
             raise ValueError("视觉引导标题框为空，无法执行局部精抠")
 
-        exclusions: list[list[tuple[int, int, int, int]]] = [[] for _ in regions]
+        exclusions: list[list[tuple[int, int, int, int]]] = []
+        alignment: list[dict[str, Any]] = []
+        for region in regions:
+            x0, y0, x1, y1 = region.bbox_xyxy
+            pad = max(16, round((y1 - y0) * 0.35))
+            cx0, cy0 = max(0, x0 - pad), max(0, y0 - pad)
+            cx1, cy1 = min(w, x1 + pad), min(h, y1 + pad)
+            crop = rgb[cy0:cy1, cx0:cx1]
+            ch, cw = crop.shape[:2]
+            rows: list[dict[str, Any]] = []
+            rejected: list[tuple[int, int, int, int]] = []
+            ocr_err: Optional[str] = None
+            try:
+                canvas = cv2.copyMakeBorder(
+                    crop, 0, max(0, cw // 3 - ch), 0, max(0, ch // 3 - cw), cv2.BORDER_REPLICATE
+                )
+                ocr = self.ocr.analyze(
+                    canvas,
+                    OCRConfig(max_input_side=960, det_limit_side_len=640, enable_title_band_rescue=False),
+                )
+                if ocr.error:
+                    ocr_err = str(ocr.error)
+                else:
+                    ocr_items: list[tuple[str, tuple[int, int, int, int]]] = []
+                    for item in ocr.boxes:
+                        bx0, by0, bx1, by1 = item["bbox_xyxy"]
+                        if bx0 >= cw or by0 >= ch or not item["recognition_ok"]:
+                            continue
+                        box = (
+                            max(cx0, round(bx0 + cx0) - 2),
+                            max(cy0, round(by0 + cy0) - 2),
+                            min(cx1, round(bx1 + cx0) + 2),
+                            min(cy1, round(by1 + cy0) + 2),
+                        )
+                        ocr_items.append((item["text"], box))
+                    rows, rejected = detect_guided_box_nontitle_exclusions(
+                        region.role, (x0, y0, x1, y1), ocr_items, (h, w)
+                    )
+            except Exception as exc:
+                ocr_err = f"{type(exc).__name__}: {exc}"
+            exclusions.append(rejected)
+            entry: dict[str, Any] = {
+                "role": region.role,
+                "guided_by": source_tag,
+                "local_ocr": rows,
+            }
+            if ocr_err:
+                entry["ocr_error"] = ocr_err
+            alignment.append(entry)
+
         return self._segment_and_matte_regions(
             rgb,
             regions,
             exclusions,
-            semantic={"source": source_tag, "title_boxes": [list(b) for b in title_boxes], "subtitle_boxes": [list(b) for b in (subtitle_boxes or [])]},
-            alignment=[{"role": r.role, "guided_by": source_tag} for r in regions],
+            semantic={
+                "source": source_tag,
+                "title_boxes": [list(b) for b in title_boxes],
+                "subtitle_boxes": [list(b) for b in (subtitle_boxes or [])],
+            },
+            alignment=alignment,
             started=started,
             skip_empty_regions=True,
         )

@@ -32,9 +32,10 @@ from poster_engine.layers.clean_scene import (
     CleanSceneConfig,
     PosterCleanSceneEngine,
     find_existing_title_dir,
+    should_reuse_clean_scene_cache,
 )
 from poster_engine.layers.live_action_depth import find_existing_clean_scene_dir
-from poster_engine.layers.vision_assist import VisionAssistConfig
+from poster_engine.layers.vision_assist import VisionAssistBudget, VisionAssistConfig
 
 
 def main() -> int:
@@ -72,7 +73,13 @@ def main() -> int:
         help="可选 DeepSeek 动画视觉补查（off / cost_saver / per_image）",
     )
     parser.add_argument("--vision-assist-model", default="deepseek-flash")
-    parser.add_argument("--vision-assist-max-calls", type=int, default=20)
+    parser.add_argument("--vision-assist-max-calls", type=int, default=20, help="整批云端调用总次数上限")
+    parser.add_argument(
+        "--vision-assist-max-per-image",
+        type=int,
+        default=1,
+        help="单张海报跨标题+主体总计最多云端调用次数（默认 1，优先保障标题补抠；设为 2 允许标题与主体各调用 1 次）",
+    )
     parser.add_argument("--task-id", default=None)
     parser.add_argument("--output-dir", type=Path, default=None)
     args = parser.parse_args()
@@ -80,6 +87,10 @@ def main() -> int:
     clean_dir = args.clean_dir
     title_dir = args.title_dir
     stem = None
+    vision_budget = VisionAssistBudget(
+        max_calls=int(args.vision_assist_max_calls),
+        max_calls_per_image=int(args.vision_assist_max_per_image),
+    )
 
     if clean_dir is None:
         if not args.input:
@@ -93,19 +104,11 @@ def main() -> int:
             src = rec.path
             aid = rec.asset_id
         stem = aid or src.stem
+        shared_task_id = args.task_id or stem
         clean_dir = find_existing_clean_scene_dir(stem, preferred_scope=args.scope)
-        # If title_audit is enabled and existing clean_scene cache is missing an extracted title, rebuild with audit!
-        if clean_dir is not None and args.title_audit != "off":
-            cm_p = clean_dir / "clean_scene_manifest.json"
-            has_linked_title = False
-            if cm_p.is_file():
-                try:
-                    td_s = json.loads(cm_p.read_text(encoding="utf-8")).get("title_dir")
-                    has_linked_title = bool(td_s and (Path(td_s) / "title_rgba.png").is_file())
-                except Exception:
-                    has_linked_title = False
-            if not has_linked_title:
-                clean_dir = None
+        # Unify cache rule with Poster Lab: per_image ALWAYS runs title audit; cost_saver reuses valid title cache.
+        if not should_reuse_clean_scene_cache(clean_dir, args.title_audit):
+            clean_dir = None
 
         if clean_dir is None:
             if title_dir is None:
@@ -126,7 +129,11 @@ def main() -> int:
                     max_batch_calls=int(args.vision_assist_max_calls),
                 )
                 cs_res, t_res, _ = cs_engine.clean_poster_with_title_audit(
-                    rgb, cfg=cs_cfg, title_audit_cfg=ta_cfg, task_id=args.task_id or stem
+                    rgb,
+                    cfg=cs_cfg,
+                    title_audit_cfg=ta_cfg,
+                    task_id=shared_task_id,
+                    vision_budget=vision_budget,
                 )
                 if t_res is not None:
                     title_dir = clean_dir / "extracted_title"
@@ -137,6 +144,7 @@ def main() -> int:
             cs_engine.unload_gpu_models()
     else:
         stem = clean_dir.name
+        shared_task_id = args.task_id or stem
 
     va_cfg = VisionAssistConfig(
         mode=args.vision_assist,
@@ -177,7 +185,13 @@ def main() -> int:
 
     out_dir = args.output_dir or (default_outputs_root() / "anime_depth" / stem)
     engine = AnimeDepthEngine(device=args.device)
-    res = engine.process_from_dirs(clean_dir, title_dir=title_dir, cfg=cfg, task_id=args.task_id)
+    res = engine.process_from_dirs(
+        clean_dir,
+        title_dir=title_dir,
+        cfg=cfg,
+        task_id=shared_task_id,
+        vision_budget=vision_budget,
+    )
     manifest = engine.export(
         out_dir,
         res,
@@ -192,6 +206,7 @@ def main() -> int:
                 "metrics": res.metrics,
                 "backdrop_info": res.report.get("backdrop_info"),
                 "vision_assist": res.report.get("subject_meta", {}).get("vision_assist"),
+                "vision_budget": vision_budget.to_dict(),
             },
             ensure_ascii=False,
             indent=2,

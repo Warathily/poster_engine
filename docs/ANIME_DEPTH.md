@@ -15,8 +15,10 @@
    - 针对分离的多角色/前景道具孤岛，结合 **DA3 深度 + 底部接地 y 坐标 + 尺度** 综合定序，在深度差显著时自动拆分为 `mid_character` + `fg_character` 刚性双平面（`anime_cel_3plane`）。
 3. **可选 DeepSeek 动画视觉补查 (`domain="anime"`) + 标题分割核查与引导补抠 (`DeepSeekVisionTitleAuditor`)**：
    - 复用独立云端模块 `poster_engine/layers/vision_assist.py`（单张 512 px `detail="low"`、关闭思考、`max_tokens=384`、单次请求无重试、按 `task_id` 缓存复用）：
-     - **主体/道具补查**：补查漏抠的动画角色/武器/乐器，云端框仅交由本地放大 `BiRefNet_lite` 精抠。
-     - **标题分割质量核查与补抠 (`--title-audit cost_saver|per_image`)**：当艺术化书法/破损标题导致本地严格 OCR 校验失败或抽检不完整时，DeepSeek 审视原图高亮缩略图判断 `title_split_ok`，若失败则返回归一化 1:1 标题/副标题框，严格交由 `MovieTitleEngine.extract_from_guided_boxes()` 运行本地 Hi-SAM + Alpha Matting 精抠（云端框绝不直接当遮罩），同步增强了 1 字毛笔/艺术字 OCR 模糊容错。
+     - **统一跨阶段预算 (`VisionAssistBudget`)**：命令行、批量验收与 Lab 入口统一创建单个共享 `VisionAssistBudget` 传入标题与主体两个阶段，集中统计总调用次数与 token 用量；默认 `max_calls_per_image=1`（单图跨阶段最多 1 次，优先保障标题阶段），可通过 `--vision-assist-max-per-image 2` 显式放开双阶段各 1 次。
+     - **主体/道具补查**：补查漏抠的动画角色/武器/乐器，云端框仅交由本地放大 `BiRefNet_lite` 精抠；若补查后遮罩检验异常则统一回退本地快照。
+     - **标题分割质量核查与按角色补抠 (`--title-audit cost_saver|per_image`)**：当艺术化书法/破损标题导致本地严格 OCR 校验失败或抽检不完整时，DeepSeek 审视原图高亮缩略图判断 `title_split_ok`，若失败则返回归一化 1:1 标题/副标题框，严格交由 `MovieTitleEngine.extract_from_guided_boxes()` 执行**本地非标题 OCR 排除（演员表/出品方/上映日期/标语）+ Hi-SAM + Alpha Matting 精抠**（云端框绝不直接当遮罩），并通过 `merge_title_extraction_with_rescue()` 按主标题 / 副标题独立择优接受，绝不因修副标题而替换本就完整的本地主标题。
+     - **统一缓存策略 (`should_reuse_clean_scene_cache`)**：命令行（`run_anime_depth.py`）、批量验收（`verify_anime_depth.py`）与 Lab 界面保持一致——`per_image` 必跑标题核查（命中 `title_audit_{task_id}.json` 缓存时不重复计费），`cost_saver` 在已有合法标题关联缓存时跳过。
 4. **模式 B 旗舰多部件桥接 (`compose_seethrough_with_titles`)**：
    - 预留与本机 `see-through-main` 分层 PSD 的统一桥接接口，自动保留所有部件刚性不拉伸并把独立主副标题叠回最顶层。
 5. **动画测试集扩充（17 张）**：
@@ -37,14 +39,17 @@ F:\CondaEnvs\poster_engine_venv\Scripts\python.exe scripts/verify_anime_depth.py
 
 ## 实测验收结果（2026-12-08，RTX 3060 6 GB）
 
-- **全部单元测试**：`python -m unittest discover -s tests -v` — **51/51 全部通过**（含 `tests/test_anime_depth.py` 5 项 + `tests/test_vision_assist.py` 7 项，含标题分割核查与缓存测试）。
+- **全部单元测试**：`python -m unittest discover -s tests -v` — 全部通过（含 `tests/test_anime_depth.py`、`tests/test_vision_assist.py` 等，覆盖统一回退、按角色标题补抠合并、引导框非标题 OCR 排除、跨阶段共享预算及 `per_image` 缓存一致性）。
 - **6 张代表性新动画海报 GPU 端到端验收**（`scripts/verify_anime_depth.py`，峰值显存全程 `1602.6 MiB`）：
 
-| 动画海报 | 自动风格判定 | 分层策略 | 场景层 + 文字层 | 背景变形 | 角色内部变形 (`cel_warp_diff`) | 耗时 | 视觉复核要点 |
+> [!NOTE]
+> **配置区分说明**：下表中标注为「低频平滑（旧配置实测）」的行采集自初版 `enable_bg_depth_warp=True` 批量实测；当前默认代码已将 `AnimeDepthConfig.enable_bg_depth_warp` 设为 **`False`**（所有背景风格默认输出 **锁定平面 `bg_allow_depth_warp=False`**，并叠加远景孤岛剪枝 `prune_distant_background_islands`），仅在显式开启 `enable_bg_depth_warp=True` 时才会启用低频平滑背景变形。
+
+| 动画海报 | 自动风格判定 | 分层策略 | 场景层 + 文字层 | 实测时背景变形（当前默认均为锁定平面） | 角色内部变形 (`cel_warp_diff`) | 耗时 | 视觉复核要点 |
 | --- | :---: | :---: | :---: | :---: | ---: | ---: | --- |
-| `31_suzume`（铃芽之旅） | `painterly_scenic` | `anime_cel_2plane` | `2 + 1` | 低频平滑 | `0` | `13.9 s` | 铃芽发丝、三脚凳与裙摆轮廓锐利，门框与海面倒影分离干净 |
-| `39_bocchi_the_rock`（孤独摇滚！） | `painterly_scenic` | `anime_cel_2plane` | `2 + 1` | 低频平滑 | `0` | `9.9 s` | 波奇/喜多/凉与吉他琴颈边缘清晰，角色无拉伸 |
-| `36_attack_on_titan`（进击的巨人） | `painterly_scenic` | `anime_cel_2plane` | `2 + 2` | 低频平滑 | `0` | `12.8 s` | DeepSeek 标题核查（`1.31 s`）+ 本地 Hi-SAM 完整救回 `進撃の巨人` 与 `attack on titan` 双悬浮层，城墙底图干净无残字 |
-| `37_demon_slayer_mugen_train`（鬼灭之刃） | `painterly_scenic` | `anime_cel_2plane` | `2 + 2` | 低频平滑 | `0` | `16.2 s` | 毛笔主标题 `鬼滅の刃` + 红色副标题 `無限列車編` 完整抽出并经 DeepSeek 抽检确认 `title_split_ok=true`（`1.27 s`） |
-| `41_chainsaw_man`（链锯人 4K） | `painterly_scenic` | `anime_cel_2plane` | `2 + 1` | 低频平滑 | `0` | `17.0 s` | 4K 分辨率稳定运行，电锯头盔、双臂锯刃与领带干净无破洞 |
-| `42_first_slam_dunk`（灌篮高手） | `graphic_flat` | `anime_cel_2plane` | `2 + 1` | **锁定平面** | `0` | `6.9 s` | 精准识别白底平面风格并锁定背景大字零扭曲，白纸修补无灰斑 |
+| `31_suzume`（铃芽之旅） | `painterly_scenic` | `anime_cel_2plane` | `2 + 1` | 低频平滑（旧配置 `enable_bg_depth_warp=True`） | `0` | `13.9 s` | 铃芽发丝、三脚凳与裙摆轮廓锐利，门框与海面倒影分离干净 |
+| `39_bocchi_the_rock`（孤独摇滚！） | `painterly_scenic` | `anime_cel_2plane` | `2 + 1` | 低频平滑（旧配置 `enable_bg_depth_warp=True`） | `0` | `9.9 s` | 波奇/喜多/凉与吉他琴颈边缘清晰，角色无拉伸 |
+| `36_attack_on_titan`（进击的巨人） | `painterly_scenic` | `anime_cel_2plane` | `2 + 2` | **锁定平面**（当前默认 `enable_bg_depth_warp=False` 复测） | `0` | `12.8 s` | DeepSeek 标题核查 + 本地 Hi-SAM 完整救回 `進撃の巨人` / `attack on titan` 双悬浮层；远景孤岛剪枝 + 锁定背景平面后，城墙上方超大型巨人头身与手掌完全整体不分离 |
+| `37_demon_slayer_mugen_train`（鬼灭之刃） | `painterly_scenic` | `anime_cel_2plane` | `2 + 2` | **锁定平面**（当前默认 `enable_bg_depth_warp=False` 复测） | `0` | `16.2 s` | 双专家 `textseg+hiertext` 完整抽出 `鬼滅の刃` 与红色毛笔副标题 `無限列車編`，紧贴组合锁同平面（`z=0.96`）拖动无错位 |
+| `41_chainsaw_man`（链锯人 4K） | `painterly_scenic` | `anime_cel_2plane` | `2 + 1` | 低频平滑（旧配置 `enable_bg_depth_warp=True`） | `0` | `17.0 s` | 4K 分辨率稳定运行，电锯头盔、双臂锯刃与领带干净无破洞 |
+| `42_first_slam_dunk`（灌篮高手） | `graphic_flat` | `anime_cel_2plane` | `2 + 1` | **锁定平面**（`graphic_flat` 始终锁定） | `0` | `6.9 s` | 精准识别白底平面风格并锁定背景大字零扭曲，白纸修补无灰斑 |

@@ -1513,7 +1513,8 @@ class PosterLabController:
         vision_assist_mode: str = "off",
         title_audit_mode: str = "cost_saver",
     ):
-        from poster_engine.layers.vision_assist import VisionAssistConfig
+        from poster_engine.layers.clean_scene import should_reuse_clean_scene_cache
+        from poster_engine.layers.vision_assist import VisionAssistBudget, VisionAssistConfig
 
         poster = self._resolve_poster(uploaded_path, selected_asset_id)
         self.pipeline.unload_models()
@@ -1521,20 +1522,14 @@ class PosterLabController:
         self.clean_scene_engine.unload_gpu_models()
         self.live_depth_engine.unload_gpu_models()
 
+        # Shared cloud budget across title audit & subject audit (default <=1 call/poster, prioritizing title first)
+        vision_budget = VisionAssistBudget(max_calls=20, max_calls_per_image=1)
+        shared_task_id = poster.asset_id
+
         clean_dir = find_existing_clean_scene_dir(poster.asset_id, preferred_scope="all_text")
         title_dir = None
-        if clean_dir is not None and title_audit_mode != "off":
-            import json as _json
-            cm_p = clean_dir / "clean_scene_manifest.json"
-            has_t = False
-            if cm_p.is_file():
-                try:
-                    td_s = _json.loads(cm_p.read_text(encoding="utf-8")).get("title_dir")
-                    has_t = bool(td_s and (Path(td_s) / "title_rgba.png").is_file())
-                except Exception:
-                    has_t = False
-            if not has_t or title_audit_mode == "per_image":
-                clean_dir = None
+        if not should_reuse_clean_scene_cache(clean_dir, title_audit_mode):
+            clean_dir = None
         if clean_dir is None:
             title_dir = find_existing_title_dir(poster.path, asset_id=poster.asset_id)
             cs_cfg = CleanSceneConfig(removal_scope="all_text", device="auto", auto_unload=True)
@@ -1548,7 +1543,11 @@ class PosterLabController:
                 rgb = read_image_rgb(poster.path)
                 ta_cfg = VisionAssistConfig(mode=title_audit_mode, domain="anime")  # type: ignore[arg-type]
                 cs_res, t_res, _ = self.clean_scene_engine.clean_poster_with_title_audit(
-                    rgb, cfg=cs_cfg, title_audit_cfg=ta_cfg, task_id=f"{poster.asset_id}_title"
+                    rgb,
+                    cfg=cs_cfg,
+                    title_audit_cfg=ta_cfg,
+                    task_id=shared_task_id,
+                    vision_budget=vision_budget,
                 )
                 if t_res is not None:
                     title_dir = clean_dir / "extracted_title"
@@ -1570,7 +1569,11 @@ class PosterLabController:
         )
         try:
             res = self.anime_depth_engine.process_from_dirs(
-                clean_dir, title_dir=title_dir, cfg=cfg, task_id=f"{poster.asset_id}_anime"
+                clean_dir,
+                title_dir=title_dir,
+                cfg=cfg,
+                task_id=shared_task_id,
+                vision_budget=vision_budget,
             )
         except Exception as exc:
             raise gr.Error(f"动画番剧景深构建失败：{exc}") from exc
@@ -1608,10 +1611,17 @@ class PosterLabController:
             for i, ly in enumerate(active_stack.layers)
         ]
         m = res.metrics
+        vb = vision_budget.to_dict()
+        budget_line = (
+            f"\n- **云端视觉预算**：本次调用 `{vb['calls_used']}/{vb['max_calls']}` 次"
+            f"（单图上限 `{vb['max_calls_per_image']}`，总 token `{vb['total_tokens']}`）"
+            if vb["calls_used"] > 0
+            else ""
+        )
         summary_md = (
             f"### 动画番剧景深完成 — `{poster.asset_id}` ({m['width']}×{m['height']})\n"
             f"- **背景风格**：`{m['backdrop_style']}` | **策略**：`{m['strategy']}` | **图层**：`{m['total_layer_count']}` 层（背景变形 `{'低频平滑' if m['bg_allow_depth_warp'] else '锁定平面'}`）\n"
-            f"- **耗时**：`{m['total_time_ms']/1000:.2f} s` | **峰值显存**：`{m['peak_vram_mb']:.1f} MiB`"
+            f"- **耗时**：`{m['total_time_ms']/1000:.2f} s` | **峰值显存**：`{m['peak_vram_mb']:.1f} MiB`{budget_line}"
         )
         return (
             webgl_html,

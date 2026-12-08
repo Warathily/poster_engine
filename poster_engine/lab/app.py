@@ -896,7 +896,38 @@ class PosterLabController:
         )
         return webgl_html, stack.composite_rgb(), stack.summary_rows(), status, gr.Dropdown(choices=self.seethrough_psd_choices(), value=str(psd_path))
 
-    # -------------------- Tab 5: Dedicated GPU Typography Matting Engine --------------------
+    def run_movie_titles(self, uploaded_path, selected_asset_id):
+        from poster_engine.typography.title_engine import MovieTitleEngine
+
+        poster = self._resolve_poster(uploaded_path, selected_asset_id)
+        self.pipeline.unload_models()
+        self.typography_engine.unload_gpu_models()
+        engine = MovieTitleEngine()
+        try:
+            result = engine.extract(read_image_rgb(poster.path))
+        except Exception as exc:
+            raise gr.Error(f"主副标题提取未完成：{exc}") from exc
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        out_dir = default_outputs_root() / "lab_exports" / f"movie_titles_{poster.asset_id}_{stamp}"
+        engine.export(out_dir, poster.path, result)
+        zip_path = out_dir.with_suffix(".zip")
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for path in out_dir.iterdir():
+                if path.is_file():
+                    zf.write(path, arcname=path.name)
+        rows = [["主标题" if r.role == "title" else "副标题", r.text, str(r.bbox_xyxy)] for r in result.regions]
+        return (
+            result.overlay,
+            composite_rgba_on_backdrop(result.layers["combined"], "checker_dark"),
+            composite_rgba_on_backdrop(result.layers["combined"], "white"),
+            composite_rgba_on_backdrop(result.layers["combined"], "black"),
+            [(composite_rgba_on_backdrop(result.layers[role], "checker_dark"), label)
+             for role, label in (("title", "电影主标题"), ("subtitle", "电影副标题"))],
+            rows, str(zip_path),
+            f"提取完成，用时 {result.report['total_time_ms']/1000:.1f} 秒。请检查标题完整性和边缘；识别结果为模型判断。",
+        )
+
+    # -------------------- Legacy full-typography comparison --------------------
     def run_typography_extraction(
         self,
         uploaded_path: Optional[str],
@@ -1046,6 +1077,40 @@ def create_poster_lab_app(dataset_dir: Optional[Path] = None) -> gr.Blocks:
         )
 
         with gr.Tabs():
+            with gr.Tab("5. 电影主副标题"):
+                gr.Markdown(
+                    "### 自动提取电影主标题与副标题\n"
+                    "从海报图像判断片名，保留可见的电影副标题，舍弃演员表、宣传语与上映信息。"
+                    "固定使用本机 6 GB 显存配置，无需填写片名。首次运行需下载语义模型。"
+                )
+                with gr.Row():
+                    with gr.Column(scale=1):
+                        title_poster = gr.Dropdown(label="测试集海报", choices=all_choices, value=default_aid)
+                        title_upload = gr.Image(label="或上传电影海报", type="filepath", height=220)
+                        title_run = gr.Button("提取主标题与副标题", variant="primary")
+                        title_status = gr.Markdown("选择海报后开始提取。")
+                        title_download = gr.File(label="下载透明 PNG 图层与识别报告")
+                    with gr.Column(scale=2):
+                        with gr.Row():
+                            title_overlay = gr.Image(label="识别区域（红：主标题；蓝：副标题）")
+                            title_combined = gr.Image(label="合并标题 · 棋盘格检查")
+                        with gr.Row():
+                            title_white = gr.Image(label="浅色底检查")
+                            title_black = gr.Image(label="深色底检查")
+                        title_layers = gr.Gallery(label="独立主副标题图层", columns=2)
+                        title_rows = gr.Dataframe(headers=["角色", "识别文字", "原图坐标"], interactive=False)
+                title_run.click(
+                    lambda: (None, None, None, None, [], [], None, "正在识别片名并提取图层，请稍候。"),
+                    inputs=[], outputs=[title_overlay, title_combined, title_white, title_black,
+                                       title_layers, title_rows, title_download, title_status],
+                    queue=False,
+                ).then(
+                    ctrl.run_movie_titles, inputs=[title_upload, title_poster],
+                    outputs=[title_overlay, title_combined, title_white, title_black,
+                             title_layers, title_rows, title_download, title_status],
+                    concurrency_limit=1, concurrency_id="poster_gpu",
+                )
+
             # ==================== TAB 1: V2 Multi-Mode Poster Lab ====================
             with gr.Tab("1. 海报解析与 V2 多模式视差实验室"):
                 with gr.Row():
@@ -1399,8 +1464,8 @@ def create_poster_lab_app(dataset_dir: Optional[Path] = None) -> gr.Blocks:
                     interactive=False,
                 )
 
-            # ==================== TAB 5: Dedicated GPU Typography Matting Engine ====================
-            with gr.Tab("5. 文字专精抠图引擎（GPU Typography Studio）"):
+            # ==================== LEGACY COMPARISON ====================
+            with gr.Tab("6. 旧版全部文字（对照）"):
                 gr.Markdown(
                     "### 海报文字专精抠图引擎（Hi-SAM ViT-L 双专家 GPU 推理 + 自适应高清分块 + CJK 兜底 + Big-LaMa 去色溢）\n"
                     "- 专门针对电影**艺术主标题、演员/主创名单、底部高密度演职员表、宣传语与竖排书法**进行像素级 Straight-Alpha 抠图；\n"

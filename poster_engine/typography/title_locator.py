@@ -1,0 +1,170 @@
+"""Image-only semantic title localization. No size-based role classification."""
+
+from __future__ import annotations
+
+import gc
+import json
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+import torch
+from PIL import Image
+
+MODEL_ID = "Qwen/Qwen3-VL-2B-Instruct"
+MODEL_REVISION = "89644892e4d85e24eaac8bacfd4f463576704203"
+
+PROMPT = '''Locate only the actual movie name printed on this poster, including its
+sequel/episode subtitle if visibly printed. Read the image, not a filename.
+Exclude actor/director names, credits, taglines, awards, dates, studio/streaming
+logos and slogans. A small sequel subtitle is still part of the movie name.
+For example in THE LORD OF THE RINGS: THE FELLOWSHIP OF THE RING, the former is
+title and the latter subtitle; A LEGEND COMES TO LIFE is a tagline, not a title.
+In STAR WARS: THE FORCE AWAKENS, STAR WARS is title and THE FORCE AWAKENS subtitle.
+Do not invent a subtitle from movie knowledge: include only visibly printed text.
+Return only JSON with this exact structure:
+{"regions":[{"role":"title","text":"visible movie name","bbox":[x0,y0,x1,y1]},
+{"role":"subtitle","text":"visible sequel subtitle","bbox":[x0,y0,x1,y1]}]}
+Coordinates are integers on a 0..1000 normalized image. Tight boxes around the
+lettering, not entire poster bands. Separate boxes for distinct printed lines.
+Boxes must NOT overlap. A title box must exclude the subtitle line underneath it.
+Do not put actors, studio logos, taglines or billing in these boxes. Include
+alternate-language movie-name lettering if present. Omit subtitle entries if none
+is visible. Return {"regions":[]} if the movie name cannot be read reliably.'''
+
+
+@dataclass(frozen=True)
+class TitleRegion:
+    role: str
+    text: str
+    bbox_xyxy: tuple[int, int, int, int]
+
+
+def parse_title_regions(raw: str, width: int, height: int) -> list[TitleRegion]:
+    """Accept the declared schema only; duplicate same-role regions are errors."""
+    payload = raw.strip()
+    if payload.startswith("```json\n") and payload.endswith("\n```"):
+        payload = payload[8:-4]
+    data = json.loads(payload)
+    if not isinstance(data, dict) or set(data) != {"regions"} or not isinstance(data["regions"], list):
+        raise ValueError("标题定位输出必须包含 regions 数组")
+    result = []
+    for item in data["regions"]:
+        if not isinstance(item, dict) or set(item) != {"role", "text", "bbox"}:
+            raise ValueError("标题区域必须包含 role、text、bbox")
+        if item["role"] not in ("title", "subtitle"):
+            raise ValueError("标题定位包含非主副标题角色")
+        if not isinstance(item["text"], str) or not item["text"].strip():
+            raise ValueError("标题区域缺少可见文字")
+        box = item["bbox"]
+        if not isinstance(box, list) or len(box) != 4 or any(type(v) is not int for v in box):
+            raise ValueError("bbox 必须为四个 0..1000 的整数")
+        x0, y0, x1, y1 = box
+        if not (0 <= x0 < x1 <= 1000 and 0 <= y0 < y1 <= 1000):
+            raise ValueError("标题框越界或面积为零")
+        # Use one rounding rule for both ends so adjacent normalized lines
+        # sharing an edge do not acquire a fabricated one-pixel overlap.
+        pixels = (round(x0 * width / 1000), round(y0 * height / 1000),
+                  round(x1 * width / 1000), round(y1 * height / 1000))
+        if pixels[0] >= pixels[2] or pixels[1] >= pixels[3]:
+            raise ValueError("标题框在原图上不足一个像素")
+        for prev in result:
+            a, b, c, d = prev.bbox_xyxy
+            if prev.role == item["role"] and max(a, pixels[0]) < min(c, pixels[2]) and max(b, pixels[1]) < min(d, pixels[3]):
+                raise ValueError("同角色标题定位框重复，停止导出")
+        result.append(TitleRegion(item["role"], item["text"].strip(), pixels))
+    if not any(r.role == "title" for r in result):
+        raise ValueError("图像模型未确认电影主标题；未生成文字图层")
+    if len(result) > 12:
+        raise ValueError("标题区域超过本机固定上限 12")
+    return result
+
+
+class MovieTitleLocator:
+    """A 2B vision model loaded alone on CUDA, released before Hi-SAM."""
+
+    def locate(self, image_rgb: np.ndarray) -> tuple[list[TitleRegion], dict[str, Any]]:
+        from transformers import AutoProcessor, BitsAndBytesConfig, Qwen3VLForConditionalGeneration
+
+        if not torch.cuda.is_available():
+            raise RuntimeError("本机固定配置要求 CUDA；没有切换 CPU 或旧分类器")
+        model = None
+        inputs = None
+        generated = None
+        try:
+            torch.cuda.reset_peak_memory_stats()
+            processor = AutoProcessor.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
+            model = Qwen3VLForConditionalGeneration.from_pretrained(
+                MODEL_ID, revision=MODEL_REVISION, dtype=torch.float16,
+                attn_implementation="sdpa",
+                use_kernels=False,
+                device_map={"": "cuda"},
+                quantization_config=BitsAndBytesConfig(
+                    load_in_4bit=True, bnb_4bit_quant_type="nf4",
+                    bnb_4bit_compute_dtype=torch.float16, bnb_4bit_use_double_quant=True,
+                ),
+            ).eval()
+            image = Image.fromarray(image_rgb)
+            image.thumbnail((896, 896), Image.Resampling.LANCZOS)
+            messages = [{"role": "user", "content": [
+                {"type": "image", "image": image}, {"type": "text", "text": PROMPT},
+            ]}]
+            inputs = processor.apply_chat_template(
+                messages, tokenize=True, add_generation_prompt=True,
+                return_dict=True, return_tensors="pt",
+            ).to("cuda")
+            with torch.inference_mode():
+                generated = model.generate(**inputs, max_new_tokens=768, do_sample=False)
+            raw = processor.batch_decode(
+                generated[:, inputs.input_ids.shape[1]:], skip_special_tokens=True,
+                clean_up_tokenization_spaces=False,
+            )[0]
+            try:
+                regions = parse_title_regions(raw, image_rgb.shape[1], image_rgb.shape[0])
+            except (ValueError, TypeError) as exc:
+                raise ValueError(f"{exc}; 模型原文：{raw}") from exc
+            global_raw = raw
+            global_regions = regions
+            # Second image-only pass zooms the title cluster. Small sequel text
+            # can disappear at full-poster scale even though the main logo is read.
+            h, w = image_rgb.shape[:2]
+            left = min(r.bbox_xyxy[0] for r in regions)
+            top = min(r.bbox_xyxy[1] for r in regions)
+            right = max(r.bbox_xyxy[2] for r in regions)
+            bottom = max(r.bbox_xyxy[3] for r in regions)
+            px, py = max(16, round((right-left)*0.12)), max(16, round((bottom-top)*0.25))
+            left, top, right, bottom = max(0,left-px), max(0,top-py), min(w,right+px), min(h,bottom+py)
+            zoom = Image.fromarray(image_rgb[top:bottom, left:right])
+            zoom.thumbnail((1008,1008), Image.Resampling.LANCZOS)
+            messages = [{"role": "user", "content": [
+                {"type": "image", "image": zoom},
+                {"type": "text", "text": PROMPT + "\nThis is a zoomed movie-title crop. Carefully check for a SMALL sequel subtitle between or below the large logo lines. Coordinates refer to this crop only."},
+            ]}]
+            del inputs, generated
+            inputs = processor.apply_chat_template(messages, tokenize=True, add_generation_prompt=True,
+                                                  return_dict=True, return_tensors="pt").to("cuda")
+            with torch.inference_mode():
+                generated = model.generate(**inputs, max_new_tokens=768, do_sample=False)
+            raw = processor.batch_decode(generated[:, inputs.input_ids.shape[1]:], skip_special_tokens=True,
+                                         clean_up_tokenization_spaces=False)[0]
+            try:
+                local = parse_title_regions(raw, right-left, bottom-top)
+            except (ValueError, TypeError) as exc:
+                raise ValueError(f"标题放大核验失败：{exc}; 模型原文：{raw}") from exc
+            zoom_regions = [TitleRegion(r.role, r.text, (r.bbox_xyxy[0]+left, r.bbox_xyxy[1]+top,
+                       r.bbox_xyxy[2]+left, r.bbox_xyxy[3]+top)) for r in local]
+            # A second pass must not silently delete a subtitle already visible
+            # in the global pass; local OCR will verify either scale's text.
+            regions = []
+            for role in ("title", "subtitle"):
+                chosen = [r for r in zoom_regions if r.role == role]
+                regions.extend(chosen or [r for r in global_regions if r.role == role])
+            return regions, {"model_id": MODEL_ID, "revision": MODEL_REVISION,
+                             "quantization": "nf4_double_quant_fp16",
+                             "global_raw_response": global_raw, "zoom_box_xyxy": [left,top,right,bottom],
+                             "raw_response": raw,
+                             "peak_vram_mb": round(torch.cuda.max_memory_allocated() / 2**20, 2)}
+        finally:
+            del inputs, generated, model
+            gc.collect()
+            torch.cuda.empty_cache()

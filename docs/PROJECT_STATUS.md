@@ -8,7 +8,7 @@
 
 - `v2.0.0`：2026-12-05 的本地历史里程碑，详见 `V2_MILESTONE_ARCHIVE.md`。
 - 本次源码上传：包含该基线之后的 `poster_engine/typography/`、单张和批量文字提取脚本，以及实验室文字提取页签。
-- 优化讨论尚未落实为代码改造；本次上传不新增质量验收结论，不将当前文字引擎标记为生产就绪。
+- 已新增电影主副标题专用流程，详见 `TITLE_EXTRACTION.md`；旧版全部文字引擎保留作对照。新流程仍需按实际海报验证，不标记为生产就绪。
 
 ## 本机硬件与运行环境
 
@@ -16,7 +16,7 @@
 
 历史运行环境记录为 Windows、Python 3.12.14、PyTorch 2.13.0+cu126，隔离环境路径为 `F:\CondaEnvs\poster_engine_venv`。此路径属于原开发电脑，不是其他机器的安装要求。现有 `requirements.txt` 不是精确锁文件。
 
-固定优化基线建议：现有 Hi-SAM ViT-L TextSeg + HierText 双权重、CUDA FP16、单张顺序推理、PaddleOCR CPU、高清分块开启、最多 12 块、分割后卸载再运行后续 GPU 模型。此建议未改写现有默认配置，也未经过参数搜索证明为最优。当前 CLI 的 `ultra` 使用最多 12 块，实验室使用最多 10 块，后续需统一。
+旧版全部文字基线使用 Hi-SAM ViT-L TextSeg + HierText 双权重、CUDA FP16、PaddleOCR CPU；旧版 CLI 的 `ultra` 最多 12 块，旧实验室最多 10 块。新的主副标题 CLI 与实验室共用 `TitleProfile` 固定配置，不使用旧版质量档位；其语义模型与分块规则见 `TITLE_EXTRACTION.md`。没有将固定配置称为参数搜索证明的最优方案。
 
 ## 运行资源准备
 

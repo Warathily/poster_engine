@@ -1,0 +1,5 @@
+# Tested new semantic stack on the original Python 3.12 CUDA environment.
+-r requirements.txt
+transformers==5.25.1
+bitsandbytes==0.50.2
+accelerate==1.16.0

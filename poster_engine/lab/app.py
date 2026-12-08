@@ -38,18 +38,29 @@ from poster_engine.dataset import PosterDataset, PosterRecord
 from poster_engine.lab.multilayer_webgl import build_multilayer_webgl_html
 from poster_engine.lab.webgl_viewer import build_webgl_parallax_html
 from poster_engine.layers import (
+    AnimeDepthConfig,
+    AnimeDepthEngine,
+    AnimeDepthResult,
+    CleanSceneConfig,
     DEFAULT_SEETHROUGH_ROOT,
     LDIDepthLayeredReconstructor,
+    LiveActionDepthConfig,
+    LiveActionDepthEngine,
+    LiveActionDepthResult,
     ModeDecision,
     MultiLayerStack,
     PosterBackgroundInpainter,
+    PosterCleanSceneEngine,
     PosterMultiLayerReconstructor,
     QwenImageLayeredAdapter,
     RecompositionDiagnostics,
     TextSeparationResult,
     discover_local_seethrough_psds,
     evaluate_zero_parallax_recomposition,
+    find_existing_clean_scene_dir,
+    find_existing_title_dir,
     load_seethrough_psd,
+    render_layered_cinema_bokeh,
     run_seethrough_subprocess,
     select_render_mode,
     separate_text_first,
@@ -89,6 +100,9 @@ class PosterLabController:
         self.reconstructor = PosterMultiLayerReconstructor()
         self.ldi_reconstructor = LDIDepthLayeredReconstructor()
         self.typography_engine = PosterTypographyEngine(device="auto", keep_models_loaded=False)
+        self.clean_scene_engine = PosterCleanSceneEngine(device="auto")
+        self.live_depth_engine = LiveActionDepthEngine(device="auto")
+        self.anime_depth_engine = AnimeDepthEngine(device="auto")
         self.qwen_report = QwenImageLayeredAdapter().check_hardware_support()
 
         self._text_sep_cache: dict[tuple, TextSeparationResult] = {}
@@ -106,6 +120,17 @@ class PosterLabController:
         self._last_typo_result: Optional[TypographyExtractionResult] = None
         self._last_typo_poster: Optional[PosterRecord] = None
         self._last_typo_rgb: Optional[np.ndarray] = None
+        self._last_title_sha: Optional[str] = None
+        self._last_title_rgba: Optional[np.ndarray] = None
+        self._last_title_boxes: Optional[list[tuple[int, int, int, int]]] = None
+        self._last_title_excluded_boxes: Optional[list[tuple[int, int, int, int]]] = None
+        self._last_title_dir: Optional[Path] = None
+        self._last_clean_sha: Optional[str] = None
+        self._last_clean_dir: Optional[Path] = None
+        self._last_live_result: Optional[LiveActionDepthResult] = None
+        self._last_live_asset_id: Optional[str] = None
+        self._last_anime_result: Optional[AnimeDepthResult] = None
+        self._last_anime_asset_id: Optional[str] = None
 
     def dataset_choices(self, category: str = "ALL") -> list[tuple[str, str]]:
         recs = self.dataset.valid_records
@@ -896,7 +921,768 @@ class PosterLabController:
         )
         return webgl_html, stack.composite_rgb(), stack.summary_rows(), status, gr.Dropdown(choices=self.seethrough_psd_choices(), value=str(psd_path))
 
-    # -------------------- Tab 5: Dedicated GPU Typography Matting Engine --------------------
+    def run_movie_titles(self, uploaded_path, selected_asset_id):
+        from poster_engine.typography.title_engine import MovieTitleEngine
+
+        poster = self._resolve_poster(uploaded_path, selected_asset_id)
+        self.pipeline.unload_models()
+        self.typography_engine.unload_gpu_models()
+        engine = MovieTitleEngine()
+        try:
+            result = engine.extract(read_image_rgb(poster.path))
+        except Exception as exc:
+            raise gr.Error(f"主副标题提取未完成：{exc}") from exc
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        out_dir = default_outputs_root() / "lab_exports" / f"movie_titles_{poster.asset_id}_{stamp}"
+        engine.export(out_dir, poster.path, result)
+        self._last_title_sha = poster.sha256
+        self._last_title_rgba = result.layers["combined"].copy()
+        self._last_title_boxes = [tuple(int(v) for v in r.bbox_xyxy) for r in result.regions]
+        self._last_title_excluded_boxes = [
+            tuple(int(v) for v in row["bbox_xyxy"])
+            for entry in result.report.get("alignment", [])
+            for row in entry.get("local_ocr", [])
+            if row.get("excluded") and row.get("bbox_xyxy") and len(row["bbox_xyxy"]) == 4
+        ] or None
+        self._last_title_dir = out_dir
+        zip_path = out_dir.with_suffix(".zip")
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for path in out_dir.iterdir():
+                if path.is_file():
+                    zf.write(path, arcname=path.name)
+        rows = [["主标题" if r.role == "title" else "副标题", r.text, str(r.bbox_xyxy)] for r in result.regions]
+        return (
+            result.overlay,
+            composite_rgba_on_backdrop(result.layers["combined"], "checker_dark"),
+            composite_rgba_on_backdrop(result.layers["combined"], "white"),
+            composite_rgba_on_backdrop(result.layers["combined"], "black"),
+            [(composite_rgba_on_backdrop(result.layers[role], "checker_dark"), label)
+             for role, label in (("title", "电影主标题"), ("subtitle", "电影副标题"))],
+            rows, str(zip_path),
+            f"提取完成，用时 {result.report['total_time_ms']/1000:.1f} 秒。请检查标题完整性和边缘；识别结果为模型判断。",
+        )
+
+    def run_clean_scene(
+        self,
+        uploaded_path: Optional[str],
+        selected_asset_id: Optional[str],
+        removal_scope: str,
+        inpaint_backend: str,
+        reuse_title_cache: bool,
+        enable_halo: bool,
+        halo_sensitivity: float,
+        dilation_scale: float,
+        enable_grain: bool,
+        enable_billing_bridge: bool,
+        use_hisam_nontitle: bool,
+    ):
+        poster = self._resolve_poster(uploaded_path, selected_asset_id)
+        self.pipeline.unload_models()
+        self.typography_engine.unload_gpu_models()
+        rgb = read_image_rgb(poster.path)
+
+        cfg = CleanSceneConfig(
+            removal_scope=removal_scope,  # type: ignore[arg-type]
+            inpaint_backend=inpaint_backend,  # type: ignore[arg-type]
+            device="auto",
+            native_crop_inpaint=True,
+            enable_shadow_halo_detection=bool(enable_halo),
+            halo_sensitivity=float(halo_sensitivity),
+            stroke_dilation_scale=float(dilation_scale),
+            enable_grain_matching=bool(enable_grain),
+            enable_billing_bridge=bool(enable_billing_bridge),
+            use_hisam_for_large_nontitle=bool(use_hisam_nontitle),
+            auto_unload=True,
+        )
+
+        title_source_desc = ""
+        used_title_dir: Optional[Path] = None
+        try:
+            if reuse_title_cache and self._last_title_sha == poster.sha256 and self._last_title_rgba is not None:
+                result = self.clean_scene_engine.clean_from_title_layer(
+                    rgb,
+                    self._last_title_rgba,
+                    title_region_boxes=self._last_title_boxes,
+                    excluded_neighbor_boxes=self._last_title_excluded_boxes,
+                    cfg=cfg,
+                )
+                used_title_dir = self._last_title_dir
+                title_source_desc = "复用第 5 页签刚提取的主副标题层"
+            else:
+                cached_dir = (
+                    find_existing_title_dir(poster.path, asset_id=poster.asset_id)
+                    if reuse_title_cache
+                    else None
+                )
+                if cached_dir is not None:
+                    result = self.clean_scene_engine.clean_from_title_dir(poster.path, cached_dir, cfg=cfg)
+                    used_title_dir = cached_dir
+                    title_source_desc = f"复用同哈希标题缓存 (`{cached_dir.name}`)"
+                else:
+                    result, title_res = self.clean_scene_engine.clean_poster_end_to_end(rgb, cfg=cfg)
+                    self._last_title_sha = poster.sha256
+                    self._last_title_rgba = title_res.layers["combined"].copy()
+                    self._last_title_boxes = [tuple(int(v) for v in r.bbox_xyxy) for r in title_res.regions]
+                    title_source_desc = "现场运行 MovieTitleEngine 提取主副标题后执行去字修复"
+        except Exception as exc:
+            raise gr.Error(f"无字底图修复失败：{exc}") from exc
+
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        out_dir = default_outputs_root() / "lab_exports" / f"clean_scene_{poster.asset_id}_{removal_scope}_{stamp}"
+        self.clean_scene_engine.export(out_dir, poster.path, result, title_dir=used_title_dir)
+        self._last_clean_sha = poster.sha256
+        self._last_clean_dir = out_dir
+        zip_path = out_dir.with_suffix(".zip")
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for path in out_dir.iterdir():
+                if path.is_file():
+                    zf.write(path, arcname=path.name)
+
+        m = result.metrics
+        inp = result.report.get("inpaint_meta", {})
+        grain_info = inp.get("grain_matching", {})
+        summary_md = (
+            f"### 无字底图修复完成 — `{poster.asset_id}` ({m['width']}×{m['height']})\n"
+            f"- **去字范围**：`{m['removal_scope']}` | **标题来源**：{title_source_desc}\n"
+            f"- **补全后端**：`{inp.get('backend', 'lama')}` | **原生裁剪块数**：`{inp.get('crops_processed', 0)}` "
+            f"（共 `{inp.get('tiles_evaluated', 0)}` 次推理）| **耗时**：`{m['total_time_ms']/1000:.2f} s` | "
+            f"**峰值显存**：`{m['peak_vram_mb']:.1f} MiB`\n"
+            f"- **掩码诊断**：总擦除面积 `{m['hole_ratio_pct']:.2f}%`（标题区 `{m['title_mask_pixels']:,} px`，"
+            f"其中自动捕获阴影/发光光晕 `+{m['halo_added_pixels']:,} px`；非标题杂字 `{m['extra_text_pixels']:,} px`）\n"
+            f"- **保真与接缝审计**：非遮罩像素最大偏差 **`{m['non_mask_max_diff']}`** "
+            f"(`{'严格零篡改' if m['non_mask_immutable'] else '异常'}`) | "
+            f"边界梯度连续比 `{m['seam_gradient_ratio']:.3f}` | "
+            f"局部颗粒匹配 `{'已启用' if grain_info.get('applied') else '无需补噪'}`\n"
+            f"- **标题重合成一致性（Clean + Title vs Original）**：PSNR `{m['recomp_psnr_db']:.2f} dB` | "
+            f"SSIM `{m['recomp_ssim']:.4f}` | 标题框 MAE `{m['recomp_title_bbox_mae']:.3f}`"
+        )
+        return (
+            result.clean_scene_rgb,
+            result.comparison_panel_rgb,
+            result.closeup_panel_rgb,
+            result.mask_overlay_rgb,
+            result.recomposited_rgb,
+            str(zip_path),
+            summary_md,
+        )
+
+    def run_live_action_depth(
+        self,
+        uploaded_path: Optional[str],
+        selected_asset_id: Optional[str],
+        scene_mode: str,
+        depth_model: str,
+        num_layers: int,
+        max_shift_ratio: float,
+        enable_subject: bool,
+        enable_bokeh: bool,
+        aperture: float,
+        auto_focus: bool,
+        focus_depth: float,
+        bokeh_shape: str,
+        enable_title_shadow: bool,
+        webgl_use_bokeh: bool,
+        preferred_clean_scope: str,
+        vision_assist_mode: str = "off",
+    ):
+        poster = self._resolve_poster(uploaded_path, selected_asset_id)
+        self.pipeline.unload_models()
+        self.typography_engine.unload_gpu_models()
+        self.clean_scene_engine.unload_gpu_models()
+
+        # Resolve clean_scene directory (prefer recent Tab 5.5 output -> disk cache -> run on the fly)
+        clean_dir: Optional[Path] = None
+        title_dir: Optional[Path] = None
+        source_note = ""
+        if self._last_clean_sha == poster.sha256 and self._last_clean_dir is not None and (self._last_clean_dir / "clean_scene.png").is_file():
+            clean_dir = self._last_clean_dir
+            source_note = f"复用 5.5 页签刚生成的无字底图 (`{clean_dir.name}`)"
+        else:
+            clean_dir = find_existing_clean_scene_dir(poster.asset_id, preferred_scope=preferred_clean_scope)
+            if clean_dir is not None:
+                source_note = f"复用已有无字底图缓存 (`{clean_dir.name}`)"
+            else:
+                # Generate clean_scene automatically (reusing title cache if available)
+                title_dir = find_existing_title_dir(poster.path, asset_id=poster.asset_id)
+                cs_cfg = CleanSceneConfig(removal_scope=preferred_clean_scope, device="auto", auto_unload=True)  # type: ignore[arg-type]
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+                clean_dir = default_outputs_root() / "lab_exports" / f"clean_scene_{poster.asset_id}_{preferred_clean_scope}_{stamp}"
+                if title_dir is not None:
+                    cs_res = self.clean_scene_engine.clean_from_title_dir(poster.path, title_dir, cfg=cs_cfg)
+                else:
+                    from poster_engine.typography.title_engine import MovieTitleEngine
+
+                    cs_res, t_res = self.clean_scene_engine.clean_poster_end_to_end(read_image_rgb(poster.path), cfg=cs_cfg)
+                    title_dir = clean_dir / "extracted_title"
+                    MovieTitleEngine.export(title_dir, poster.path, t_res)
+                self.clean_scene_engine.export(clean_dir, poster.path, cs_res, title_dir=title_dir)
+                self._last_clean_sha = poster.sha256
+                self._last_clean_dir = clean_dir
+                source_note = "自动串联完成去字底图后执行景深建层"
+
+        from poster_engine.layers.vision_assist import VisionAssistConfig
+
+        cfg = LiveActionDepthConfig(
+            scene_mode=scene_mode,  # type: ignore[arg-type]
+            depth_model=depth_model,  # type: ignore[arg-type]
+            device="auto",
+            enable_subject_guidance=bool(enable_subject),
+            vision_assist=VisionAssistConfig(mode=vision_assist_mode),  # type: ignore[arg-type]
+            num_spatial_layers=int(num_layers),
+            max_shift_ratio=float(max_shift_ratio),
+            enable_optical_bokeh=bool(enable_bokeh),
+            aperture=float(aperture),
+            focus_depth=None if auto_focus else float(focus_depth),
+            bokeh_shape=bokeh_shape,  # type: ignore[arg-type]
+            generate_rack_focus_panel=False,
+            enable_title_drop_shadow=bool(enable_title_shadow),
+            auto_unload=True,
+        )
+        try:
+            res = self.live_depth_engine.process_from_dirs(
+                clean_dir, title_dir=title_dir, cfg=cfg, task_id=poster.asset_id
+            )
+        except Exception as exc:
+            raise gr.Error(f"真人影视景深构建失败：{exc}") from exc
+
+        self._last_live_result = res
+        self._last_live_asset_id = poster.asset_id
+
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        out_dir = default_outputs_root() / "lab_exports" / f"live_depth_{poster.asset_id}_{stamp}"
+        self.live_depth_engine.export(out_dir, res, clean_scene_path=clean_dir / "clean_scene.png", title_dir=title_dir)
+        zip_path = out_dir.with_suffix(".zip")
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for p in out_dir.rglob("*"):
+                if p.is_file():
+                    zf.write(p, arcname=str(p.relative_to(out_dir)))
+
+        active_stack = res.bokeh_stack if (webgl_use_bokeh and enable_bokeh) else res.sharp_stack
+        webgl_html = build_multilayer_webgl_html(
+            active_stack,
+            yaw_deg=0.0,
+            pitch_deg=0.0,
+            depth_strength=1.0,
+            max_shift_ratio=cfg.max_shift_ratio,
+            focus_depth=res.focus_depth_used,
+            title=f"轨道 1 真人影视景深 — {poster.asset_id}",
+            subtitle=f"{len(active_stack.layers)} layers · Focus z={res.focus_depth_used:.2f} · MaxShift={cfg.max_shift_ratio:.3f}",
+            height_px=600,
+            max_texture_dim=960,
+        )
+        def _layer_tag(ly):
+            if ly.is_rigid:
+                return "刚性文字"
+            return "16bit深度变形" if ly.allow_depth_warp else "形状锁定(可虚化)"
+        gallery = [
+            (_rgba_on_checkerboard(ly.rgba), f"{i}: {ly.name} (z={ly.closeness:.2f}, {_layer_tag(ly)})")
+            for i, ly in enumerate(active_stack.layers)
+        ]
+        m = res.metrics
+        summary_md = (
+            f"### 真人影视景深完成 — `{poster.asset_id}` ({m['width']}×{m['height']})\n"
+            f"- **底图来源**：{source_note} | **模式**：`{m['scene_mode']}` / `{m['strategy']}` | **深度模型**：`{m['depth_model']}`\n"
+            f"- **图层结构**：`{m['spatial_layer_count']}` 场景层 → 共 **`{m['total_layer_count']}`** 层（主体整层保护 `{'已启用' if m['subject_valid'] else '安全降级'}`，最大位移 `{m['max_shift_ratio']:.3f}`）\n"
+            f"- **分层虚化（艺术控制）**：`{'开启' if m['bokeh_enabled'] else '关闭'}` | 焦点 `z = {m['focus_depth_used']:.2f}` (`{m['focus_mode']}`) | 虚化强度 `{m['aperture']:.2f}` | 核形 `{m['bokeh_shape']}`\n"
+            f"- **性能与显存**：总耗时 `{m['total_time_ms']/1000:.2f} s` | **峰值显存**：`{m['peak_vram_mb']:.1f} MiB`"
+        )
+        return (
+            webgl_html,
+            res.dof_bokeh_rgb,
+            res.rack_focus_panel_rgb,
+            res.parallax_grid_rgb,
+            res.depth_vis_rgb,
+            gallery,
+            round(res.focus_depth_used, 2),
+            str(zip_path),
+            summary_md,
+        )
+
+    def rerender_live_bokeh(
+        self,
+        enable_bokeh: bool,
+        aperture: float,
+        focus_depth: float,
+        bokeh_shape: str,
+        max_shift_ratio: float,
+        webgl_use_bokeh: bool,
+    ):
+        """Instant Bokeh / shift re-render from cached sharp_stack (<1s, zero GPU model reload!)."""
+        if self._last_live_result is None:
+            return gr.update(), gr.update(), gr.update()
+        res = self._last_live_result
+        if enable_bokeh and aperture > 1e-3:
+            b_stack, dof_rgb = render_layered_cinema_bokeh(
+                res.sharp_stack,
+                focus_depth=float(focus_depth),
+                aperture=float(aperture),
+                bokeh_shape=bokeh_shape,  # type: ignore[arg-type]
+            )
+        else:
+            b_stack = res.sharp_stack
+            dof_rgb = res.sharp_stack.composite_rgb()
+
+        active_stack = b_stack if (webgl_use_bokeh and enable_bokeh) else res.sharp_stack
+        webgl_html = build_multilayer_webgl_html(
+            active_stack,
+            yaw_deg=0.0,
+            pitch_deg=0.0,
+            depth_strength=1.0,
+            max_shift_ratio=float(max_shift_ratio),
+            focus_depth=float(focus_depth),
+            title=f"轨道 1 真人影视景深 — {self._last_live_asset_id or ''}",
+            subtitle=f"{len(active_stack.layers)} layers · Focus z={float(focus_depth):.2f} · Blur={float(aperture):.2f} · MaxShift={float(max_shift_ratio):.3f}",
+            height_px=600,
+            max_texture_dim=960,
+        )
+        def _layer_tag(ly):
+            if ly.is_rigid:
+                return "刚性文字"
+            return "16bit深度变形" if ly.allow_depth_warp else "形状锁定(可虚化)"
+        gallery = [
+            (_rgba_on_checkerboard(ly.rgba), f"{i}: {ly.name} (z={ly.closeness:.2f}, {_layer_tag(ly)})")
+            for i, ly in enumerate(active_stack.layers)
+        ]
+        return webgl_html, dof_rgb, gallery
+
+    def live_depth_cached_choices(self) -> list[tuple[str, str]]:
+        """Discover pre-generated Track 1 Live-Action Depth bundles for instant viewing."""
+        root = default_outputs_root()
+        choices: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for base in (
+            root / "live_action_depth_vision_test",
+            root / "live_action_depth_validation",
+            root / "live_action_depth",
+        ):
+            if not base.is_dir():
+                continue
+            for sub in sorted(base.iterdir()):
+                mf = sub / "depth_scene_manifest.json"
+                if sub.is_dir() and mf.is_file() and str(sub.resolve()) not in seen:
+                    seen.add(str(sub.resolve()))
+                    choices.append((f"{sub.name} ({base.name})", str(sub)))
+        return choices
+
+    def load_cached_live_depth(self, cached_dir_str: Optional[str], webgl_use_bokeh: bool):
+        """Instantly load an existing Track 1 depth & bokeh bundle into WebGL + panels (<0.5s)."""
+        if not cached_dir_str:
+            raise gr.Error("没有找到已产出的景深结果目录，请点击“生成真人影视景深分层与散景”。")
+        bundle_dir = Path(cached_dir_str)
+        mf_path = bundle_dir / "depth_scene_manifest.json"
+        if not mf_path.is_file():
+            raise gr.Error(f"未找到 depth_scene_manifest.json: {mf_path}")
+
+        import json
+        from poster_engine.io_utils import read_depth_16bit_png, read_image_rgba
+        from poster_engine.layers.seethrough_backend import ParallaxLayer
+
+        mf = json.loads(mf_path.read_text(encoding="utf-8"))
+        w, h = int(mf["width"]), int(mf["height"])
+        m = mf.get("metrics", {})
+        focus_z = float(m.get("focus_depth_used", 0.5))
+
+        def _load_stack(entries: list[dict], source_type: str) -> MultiLayerStack:
+            layers: list[ParallaxLayer] = []
+            bg_d = None
+            for item in entries:
+                rgba = read_image_rgba(bundle_dir / item["rgba_file"])
+                dmap = None
+                if item.get("depth_16bit_file") and (bundle_dir / item["depth_16bit_file"]).is_file():
+                    dmap = read_depth_16bit_png(bundle_dir / item["depth_16bit_file"])
+                if item.get("is_background") and dmap is not None:
+                    bg_d = dmap
+                is_rig = bool(item.get("is_rigid", False))
+                default_warp = (not is_rig) and (item.get("name") != "fg_subject")
+                allow_warp = bool(item.get("allow_depth_warp", default_warp))
+                layers.append(
+                    ParallaxLayer(
+                        name=item["name"],
+                        rgba=rgba,
+                        closeness=float(item["closeness"]),
+                        is_background=bool(item.get("is_background", False)),
+                        is_rigid=is_rig,
+                        depth_map_01=dmap,
+                        allow_depth_warp=allow_warp,
+                    )
+                )
+            return MultiLayerStack(
+                canvas_width=w,
+                canvas_height=h,
+                layers=layers,
+                source_type=source_type,
+                background_depth_01=bg_d,
+            )
+
+        sharp_stack = _load_stack(mf.get("sharp_layers", []), "live_action_depth_layers")
+        bokeh_entries = mf.get("bokeh_layers", [])
+        if bokeh_entries:
+            # Copy per-layer depth maps & allow_depth_warp from sharp_layers so reloaded assets keep exact warp rules!
+            for bi, be in enumerate(bokeh_entries):
+                if bi < len(mf.get("sharp_layers", [])):
+                    se = mf["sharp_layers"][bi]
+                    be = {
+                        **be,
+                        "depth_16bit_file": se.get("depth_16bit_file"),
+                        "is_background": se.get("is_background", False),
+                        "allow_depth_warp": be.get("allow_depth_warp", se.get("allow_depth_warp", not se.get("is_rigid", False))),
+                    }
+                    bokeh_entries[bi] = be
+            bokeh_stack = _load_stack(bokeh_entries, "live_action_cinema_bokeh")
+        else:
+            bokeh_stack = sharp_stack
+
+        dof_rgb = read_image_rgb(bundle_dir / mf["files"]["dof_bokeh"])
+        rack_rgb = read_image_rgb(bundle_dir / mf["files"]["rack_focus_panel"])
+        parallax_rgb = read_image_rgb(bundle_dir / mf["files"]["parallax_grid"])
+        depth_vis_rgb = read_image_rgb(bundle_dir / mf["files"]["depth_vis"])
+        refined_d = read_depth_16bit_png(bundle_dir / mf["files"]["refined_depth_16bit"])
+        saved_shift = float(m.get("max_shift_ratio", mf.get("config", {}).get("max_shift_ratio", 0.008)))
+
+        # Cache so user can immediately drag Blur / Focus sliders for <1s live rerender!
+        self._last_live_result = LiveActionDepthResult(
+            raw_depth=refined_d,
+            refined_closeness=refined_d,
+            depth_vis_rgb=depth_vis_rgb,
+            subject_alpha=None,
+            sharp_stack=sharp_stack,
+            bokeh_stack=bokeh_stack,
+            dof_bokeh_rgb=dof_rgb,
+            rack_focus_panel_rgb=rack_rgb,
+            parallax_grid_rgb=parallax_rgb,
+            focus_depth_used=focus_z,
+            metrics=m,
+            report=mf,
+        )
+        self._last_live_asset_id = bundle_dir.name
+
+        active_stack = bokeh_stack if (webgl_use_bokeh and m.get("bokeh_enabled", True)) else sharp_stack
+        webgl_html = build_multilayer_webgl_html(
+            active_stack,
+            yaw_deg=0.0,
+            pitch_deg=0.0,
+            depth_strength=1.0,
+            max_shift_ratio=saved_shift,
+            focus_depth=focus_z,
+            title=f"轨道 1 真人影视景深（已加载实测结果）— {bundle_dir.name}",
+            subtitle=f"{len(active_stack.layers)} layers · Focus z={focus_z:.2f} · MaxShift={saved_shift:.3f}",
+            height_px=600,
+            max_texture_dim=960,
+        )
+        def _layer_tag(ly):
+            if ly.is_rigid:
+                return "刚性文字"
+            return "16bit深度变形" if ly.allow_depth_warp else "形状锁定(可虚化)"
+        gallery = [
+            (_rgba_on_checkerboard(ly.rgba), f"{i}: {ly.name} (z={ly.closeness:.2f}, {_layer_tag(ly)})")
+            for i, ly in enumerate(active_stack.layers)
+        ]
+        summary_md = (
+            f"### 已秒开实测景深结果 — `{bundle_dir.name}` ({w}×{h})\n"
+            f"- **目录**：`{bundle_dir}` | **策略**：`{m.get('strategy', '')}` | **图层**：`{len(active_stack.layers)}` 层 | **最大位移**：`{saved_shift:.3f}`\n"
+            f"- **焦点**：`z = {focus_z:.2f}` | **虚化强度（艺术控制）**：`{m.get('aperture', 0.0)}` | **峰值显存**：`{m.get('peak_vram_mb', 0):.1f} MiB`\n"
+            f"- 提示：移动右侧 WebGL 画布鼠标体验 2.5D 视差（人物层已锁形防撕裂），或调节下方**虚化强度/焦点/位移**点击“仅更新虚化/焦点/位移”实时预览！"
+        )
+        return webgl_html, dof_rgb, rack_rgb, parallax_rgb, depth_vis_rgb, gallery, round(focus_z, 2), round(saved_shift, 3), summary_md
+
+    # -------------------- Track 2: Anime Multiplane Depth --------------------
+    def anime_depth_cached_choices(self) -> list[tuple[str, str]]:
+        """Discover pre-generated Track 2 Anime Multiplane Depth bundles for instant viewing."""
+        root = default_outputs_root()
+        choices: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for base in (root / "anime_depth_validation", root / "anime_depth"):
+            if not base.is_dir():
+                continue
+            for sub in sorted(base.iterdir()):
+                mf = sub / "depth_scene_manifest.json"
+                if sub.is_dir() and mf.is_file() and str(sub.resolve()) not in seen:
+                    seen.add(str(sub.resolve()))
+                    choices.append((f"{sub.name} ({base.name})", str(sub)))
+        return choices
+
+    def load_cached_anime_depth(self, cached_dir_str: Optional[str], webgl_use_blur: bool):
+        """Instantly load a pre-generated Track 2 Anime Multiplane bundle (<0.5s)."""
+        if not cached_dir_str:
+            raise gr.Error("没有找到已产出的动画景深结果目录，请点击“生成动画番剧景深分层与预览”。")
+        bundle_dir = Path(cached_dir_str)
+        mf_path = bundle_dir / "depth_scene_manifest.json"
+        if not mf_path.is_file():
+            raise gr.Error(f"未找到 depth_scene_manifest.json: {mf_path}")
+
+        import json
+        from poster_engine.io_utils import read_depth_16bit_png, read_image_rgba
+        from poster_engine.layers.seethrough_backend import ParallaxLayer
+
+        mf = json.loads(mf_path.read_text(encoding="utf-8"))
+        w, h = int(mf["width"]), int(mf["height"])
+        m = mf.get("metrics", {})
+        focus_z = float(m.get("focus_depth_used", 0.72))
+        style = str(m.get("backdrop_style", "auto"))
+
+        def _load_stack(entries: list[dict], source_type: str) -> MultiLayerStack:
+            layers: list[ParallaxLayer] = []
+            bg_d = None
+            for item in entries:
+                rgba = read_image_rgba(bundle_dir / item["rgba_file"])
+                dmap = None
+                if item.get("depth_16bit_file") and (bundle_dir / item["depth_16bit_file"]).is_file():
+                    dmap = read_depth_16bit_png(bundle_dir / item["depth_16bit_file"])
+                if item.get("is_background") and dmap is not None:
+                    bg_d = dmap
+                is_rig = bool(item.get("is_rigid", False))
+                allow_warp = bool(item.get("allow_depth_warp", False))
+                layers.append(
+                    ParallaxLayer(
+                        name=item["name"],
+                        rgba=rgba,
+                        closeness=float(item["closeness"]),
+                        is_background=bool(item.get("is_background", False)),
+                        is_rigid=is_rig,
+                        depth_map_01=dmap,
+                        allow_depth_warp=allow_warp,
+                    )
+                )
+            return MultiLayerStack(w, h, layers, source_type, str(bundle_dir), bg_d)
+
+        sharp_stack = _load_stack(mf["sharp_layers"], "anime_multiplane_layers")
+        bokeh_stack = _load_stack(mf["bokeh_layers"], "anime_multiplane_blur") if mf.get("bokeh_layers") else sharp_stack
+        dof_rgb = read_image_rgb(bundle_dir / mf["files"]["dof_bokeh"])
+        rack_rgb = read_image_rgb(bundle_dir / mf["files"]["rack_focus_panel"])
+        parallax_rgb = read_image_rgb(bundle_dir / mf["files"]["parallax_grid"])
+        depth_vis_rgb = read_image_rgb(bundle_dir / mf["files"]["depth_vis"])
+        refined_d = read_depth_16bit_png(bundle_dir / mf["files"]["refined_depth_16bit"])
+        saved_shift = float(m.get("max_shift_ratio", mf.get("config", {}).get("max_shift_ratio", 0.009)))
+
+        self._last_anime_result = AnimeDepthResult(
+            raw_depth=refined_d,
+            refined_closeness=refined_d,
+            depth_vis_rgb=depth_vis_rgb,
+            subject_alpha=None,
+            sharp_stack=sharp_stack,
+            bokeh_stack=bokeh_stack,
+            dof_bokeh_rgb=dof_rgb,
+            rack_focus_panel_rgb=rack_rgb,
+            parallax_grid_rgb=parallax_rgb,
+            focus_depth_used=focus_z,
+            backdrop_style=style,
+            metrics=m,
+            report=mf,
+        )
+        self._last_anime_asset_id = bundle_dir.name
+
+        active_stack = bokeh_stack if (webgl_use_blur and m.get("bokeh_enabled", False)) else sharp_stack
+        webgl_html = build_multilayer_webgl_html(
+            active_stack,
+            yaw_deg=0.0,
+            pitch_deg=0.0,
+            depth_strength=1.0,
+            max_shift_ratio=saved_shift,
+            focus_depth=focus_z,
+            title=f"轨道 2 动画赛璐璐景深（已加载实测结果）— {bundle_dir.name}",
+            subtitle=f"{len(active_stack.layers)} layers · Style={style} · MaxShift={saved_shift:.3f}",
+            height_px=600,
+            max_texture_dim=960,
+        )
+        def _layer_tag(ly):
+            if ly.is_rigid:
+                return "刚性文字"
+            return "平滑背景深度" if ly.allow_depth_warp else "刚性赛璐璐卡纸"
+        gallery = [
+            (_rgba_on_checkerboard(ly.rgba), f"{i}: {ly.name} (z={ly.closeness:.2f}, {_layer_tag(ly)})")
+            for i, ly in enumerate(active_stack.layers)
+        ]
+        summary_md = (
+            f"### 已秒开动画番剧景深结果 — `{bundle_dir.name}` ({w}×{h})\n"
+            f"- **背景风格**：`{style}` | **分层策略**：`{m.get('strategy', '')}` | **图层**：`{len(active_stack.layers)}` 层 | **背景变形**：`{'开启(低频平滑)' if m.get('bg_allow_depth_warp') else '锁定平面'}`\n"
+            f"- **最大位移**：`{saved_shift:.3f}` | **焦点**：`z = {focus_z:.2f}` | **峰值显存**：`{m.get('peak_vram_mb', 0):.1f} MiB`"
+        )
+        return webgl_html, dof_rgb, rack_rgb, parallax_rgb, depth_vis_rgb, gallery, round(focus_z, 2), round(saved_shift, 3), summary_md
+
+    def run_anime_depth(
+        self,
+        uploaded_path: Optional[str],
+        selected_asset_id: Optional[str],
+        backdrop_style: str,
+        enable_multiplane: bool,
+        max_shift_ratio: float,
+        enable_blur: bool,
+        blur_intensity: float,
+        enable_title_shadow: bool,
+        webgl_use_blur: bool,
+        vision_assist_mode: str = "off",
+        title_audit_mode: str = "cost_saver",
+    ):
+        from poster_engine.layers.clean_scene import should_reuse_clean_scene_cache
+        from poster_engine.layers.vision_assist import VisionAssistBudget, VisionAssistConfig
+
+        poster = self._resolve_poster(uploaded_path, selected_asset_id)
+        self.pipeline.unload_models()
+        self.typography_engine.unload_gpu_models()
+        self.clean_scene_engine.unload_gpu_models()
+        self.live_depth_engine.unload_gpu_models()
+
+        # Shared cloud budget across title audit & subject audit (default <=1 call/poster, prioritizing title first)
+        vision_budget = VisionAssistBudget(max_calls=20, max_calls_per_image=1)
+        shared_task_id = poster.asset_id
+
+        clean_dir = find_existing_clean_scene_dir(poster.asset_id, preferred_scope="all_text")
+        title_dir = None
+        if not should_reuse_clean_scene_cache(clean_dir, title_audit_mode):
+            clean_dir = None
+        if clean_dir is None:
+            title_dir = find_existing_title_dir(poster.path, asset_id=poster.asset_id)
+            cs_cfg = CleanSceneConfig(removal_scope="all_text", device="auto", auto_unload=True)
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            clean_dir = default_outputs_root() / "lab_exports" / f"clean_scene_{poster.asset_id}_all_text_{stamp}"
+            if title_dir is not None and title_audit_mode != "per_image":
+                cs_res = self.clean_scene_engine.clean_from_title_dir(poster.path, title_dir, cfg=cs_cfg)
+            else:
+                from poster_engine.typography.title_engine import MovieTitleEngine
+
+                rgb = read_image_rgb(poster.path)
+                ta_cfg = VisionAssistConfig(mode=title_audit_mode, domain="anime")  # type: ignore[arg-type]
+                cs_res, t_res, _ = self.clean_scene_engine.clean_poster_with_title_audit(
+                    rgb,
+                    cfg=cs_cfg,
+                    title_audit_cfg=ta_cfg,
+                    task_id=shared_task_id,
+                    vision_budget=vision_budget,
+                )
+                if t_res is not None:
+                    title_dir = clean_dir / "extracted_title"
+                    MovieTitleEngine.export(title_dir, poster.path, t_res)
+                else:
+                    title_dir = None
+            self.clean_scene_engine.export(clean_dir, poster.path, cs_res, title_dir=title_dir)
+            self.clean_scene_engine.unload_gpu_models()
+
+        cfg = AnimeDepthConfig.anti_tear_debug(
+            backdrop_style=backdrop_style,  # type: ignore[arg-type]
+            device="auto",
+            enable_multiplane_split=bool(enable_multiplane),
+            max_shift_ratio=float(max_shift_ratio),
+            enable_background_blur=bool(enable_blur),
+            blur_intensity=float(blur_intensity),
+            enable_title_drop_shadow=bool(enable_title_shadow),
+            vision_assist=VisionAssistConfig(mode=vision_assist_mode, domain="anime"),  # type: ignore[arg-type]
+        )
+        try:
+            res = self.anime_depth_engine.process_from_dirs(
+                clean_dir,
+                title_dir=title_dir,
+                cfg=cfg,
+                task_id=shared_task_id,
+                vision_budget=vision_budget,
+            )
+        except Exception as exc:
+            raise gr.Error(f"动画番剧景深构建失败：{exc}") from exc
+
+        self._last_anime_result = res
+        self._last_anime_asset_id = poster.asset_id
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        out_dir = default_outputs_root() / "lab_exports" / f"anime_depth_{poster.asset_id}_{stamp}"
+        self.anime_depth_engine.export(out_dir, res, clean_scene_path=clean_dir / "clean_scene.png", title_dir=title_dir)
+        zip_path = out_dir.with_suffix(".zip")
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for p in out_dir.rglob("*"):
+                if p.is_file():
+                    zf.write(p, arcname=str(p.relative_to(out_dir)))
+
+        active_stack = res.bokeh_stack if (webgl_use_blur and enable_blur) else res.sharp_stack
+        webgl_html = build_multilayer_webgl_html(
+            active_stack,
+            yaw_deg=0.0,
+            pitch_deg=0.0,
+            depth_strength=1.0,
+            max_shift_ratio=cfg.max_shift_ratio,
+            focus_depth=res.focus_depth_used,
+            title=f"轨道 2 动画赛璐璐景深 — {poster.asset_id}",
+            subtitle=f"{len(active_stack.layers)} layers · Style={res.backdrop_style} · MaxShift={cfg.max_shift_ratio:.3f}",
+            height_px=600,
+            max_texture_dim=960,
+        )
+        def _layer_tag(ly):
+            if ly.is_rigid:
+                return "刚性文字"
+            return "平滑背景深度" if ly.allow_depth_warp else "刚性赛璐璐卡纸"
+        gallery = [
+            (_rgba_on_checkerboard(ly.rgba), f"{i}: {ly.name} (z={ly.closeness:.2f}, {_layer_tag(ly)})")
+            for i, ly in enumerate(active_stack.layers)
+        ]
+        m = res.metrics
+        vb = vision_budget.to_dict()
+        budget_line = (
+            f"\n- **云端视觉预算**：本次调用 `{vb['calls_used']}/{vb['max_calls']}` 次"
+            f"（单图上限 `{vb['max_calls_per_image']}`，总 token `{vb['total_tokens']}`）"
+            if vb["calls_used"] > 0
+            else ""
+        )
+        summary_md = (
+            f"### 动画番剧景深完成 — `{poster.asset_id}` ({m['width']}×{m['height']})\n"
+            f"- **背景风格**：`{m['backdrop_style']}` | **策略**：`{m['strategy']}` | **图层**：`{m['total_layer_count']}` 层（背景变形 `{'低频平滑' if m['bg_allow_depth_warp'] else '锁定平面'}`）\n"
+            f"- **耗时**：`{m['total_time_ms']/1000:.2f} s` | **峰值显存**：`{m['peak_vram_mb']:.1f} MiB`{budget_line}"
+        )
+        return (
+            webgl_html,
+            res.dof_bokeh_rgb,
+            res.rack_focus_panel_rgb,
+            res.parallax_grid_rgb,
+            res.depth_vis_rgb,
+            gallery,
+            round(res.focus_depth_used, 2),
+            str(zip_path),
+            summary_md,
+        )
+
+    def rerender_anime_blur(
+        self,
+        enable_blur: bool,
+        blur_intensity: float,
+        focus_depth: float,
+        max_shift_ratio: float,
+        webgl_use_blur: bool,
+    ):
+        """Instant Track 2 blur/shift re-render from cached sharp cel stack (<1s)."""
+        if self._last_anime_result is None:
+            return gr.update(), gr.update(), gr.update()
+        res = self._last_anime_result
+        if enable_blur and blur_intensity > 1e-3:
+            b_stack, dof_rgb = render_layered_cinema_bokeh(
+                res.sharp_stack,
+                focus_depth=float(focus_depth),
+                aperture=float(blur_intensity),
+                dof_deadzone=0.08,
+                max_bokeh_radius_px=16,
+                highlight_boost=0.15,
+            )
+        else:
+            b_stack = res.sharp_stack
+            dof_rgb = res.sharp_stack.composite_rgb()
+        active_stack = b_stack if (webgl_use_blur and enable_blur) else res.sharp_stack
+        webgl_html = build_multilayer_webgl_html(
+            active_stack,
+            yaw_deg=0.0,
+            pitch_deg=0.0,
+            depth_strength=1.0,
+            max_shift_ratio=float(max_shift_ratio),
+            focus_depth=float(focus_depth),
+            title=f"轨道 2 动画赛璐璐景深 — {self._last_anime_asset_id or ''}",
+            subtitle=f"{len(active_stack.layers)} layers · Style={res.backdrop_style} · MaxShift={float(max_shift_ratio):.3f}",
+            height_px=600,
+            max_texture_dim=960,
+        )
+        def _layer_tag(ly):
+            if ly.is_rigid:
+                return "刚性文字"
+            return "平滑背景深度" if ly.allow_depth_warp else "刚性赛璐璐卡纸"
+        gallery = [
+            (_rgba_on_checkerboard(ly.rgba), f"{i}: {ly.name} (z={ly.closeness:.2f}, {_layer_tag(ly)})")
+            for i, ly in enumerate(active_stack.layers)
+        ]
+        return webgl_html, dof_rgb, gallery
+
+    # -------------------- Legacy full-typography comparison --------------------
     def run_typography_extraction(
         self,
         uploaded_path: Optional[str],
@@ -1046,6 +1832,446 @@ def create_poster_lab_app(dataset_dir: Optional[Path] = None) -> gr.Blocks:
         )
 
         with gr.Tabs():
+            with gr.Tab("5. 电影主副标题"):
+                gr.Markdown(
+                    "### 自动提取电影主标题与副标题\n"
+                    "从海报图像判断片名，保留可见的电影副标题，舍弃演员表、宣传语与上映信息。"
+                    "固定使用本机 6 GB 显存配置，无需填写片名。首次运行需下载语义模型。"
+                )
+                with gr.Row():
+                    with gr.Column(scale=1):
+                        title_poster = gr.Dropdown(label="测试集海报", choices=all_choices, value=default_aid)
+                        title_upload = gr.Image(label="或上传电影海报", type="filepath", height=220)
+                        title_run = gr.Button("提取主标题与副标题", variant="primary")
+                        title_status = gr.Markdown("选择海报后开始提取。")
+                        title_download = gr.File(label="下载透明 PNG 图层与识别报告")
+                    with gr.Column(scale=2):
+                        with gr.Row():
+                            title_overlay = gr.Image(label="识别区域（红：主标题；蓝：副标题）")
+                            title_combined = gr.Image(label="合并标题 · 棋盘格检查")
+                        with gr.Row():
+                            title_white = gr.Image(label="浅色底检查")
+                            title_black = gr.Image(label="深色底检查")
+                        title_layers = gr.Gallery(label="独立主副标题图层", columns=2)
+                        title_rows = gr.Dataframe(headers=["角色", "识别文字", "原图坐标"], interactive=False)
+                title_run.click(
+                    lambda: (None, None, None, None, [], [], None, "正在识别片名并提取图层，请稍候。"),
+                    inputs=[], outputs=[title_overlay, title_combined, title_white, title_black,
+                                       title_layers, title_rows, title_download, title_status],
+                    queue=False,
+                ).then(
+                    ctrl.run_movie_titles, inputs=[title_upload, title_poster],
+                    outputs=[title_overlay, title_combined, title_white, title_black,
+                             title_layers, title_rows, title_download, title_status],
+                    concurrency_limit=1, concurrency_id="poster_gpu",
+                )
+
+            with gr.Tab("5.5 无字底图修复（去标题/全去字）"):
+                gr.Markdown(
+                    "### 独立去标题 / 无字场景高质量修复模块 (`PosterCleanSceneEngine`)\n"
+                    "- 自动衔接 `MovieTitleEngine` 标题透明层，支持 **仅去主副标题 (`title_only`)**、"
+                    "**全去字 (`all_text`：主副标题 + 演员/宣传语/底部演职员表)** 与 **仅去非标题杂字 (`non_title_only`)**；\n"
+                    "- 内置 **阴影/外发光光晕自动检测**、**原生 1:1 局部上下文 Big-LaMa 补全**（无全图缩放模糊、修正 mod-8 偏移）、"
+                    "**局部胶片颗粒匹配** 与 **非遮罩区域严格零篡改保证 (`non_mask_max_diff == 0`)**。"
+                )
+                with gr.Row():
+                    with gr.Column(scale=1, min_width=340):
+                        cs_poster = gr.Dropdown(label="测试集海报", choices=all_choices, value=default_aid)
+                        cs_upload = gr.Image(label="或上传电影海报", type="filepath", height=180)
+                        cs_scope = gr.Radio(
+                            label="去字范围",
+                            choices=[
+                                ("仅去主副标题（保留其余海报文字）", "title_only"),
+                                ("全去字（主副标题 + 演员/宣传语/底部演职员表）", "all_text"),
+                                ("仅去非标题杂字（保护主副标题不动）", "non_title_only"),
+                            ],
+                            value="title_only",
+                        )
+                        cs_backend = gr.Radio(
+                            label="背景补全引擎",
+                            choices=[
+                                ("Big-LaMa 原生分辨率局部裁剪（推荐）", "lama"),
+                                ("OpenCV Telea 快速预览（CPU）", "opencv_fast"),
+                            ],
+                            value="lama",
+                        )
+                        cs_reuse_cb = gr.Checkbox(
+                            label="自动复用同哈希主副标题缓存（秒级修复，免重复提取）",
+                            value=True,
+                        )
+                        with gr.Accordion("高级阴影光晕与质感精修参数", open=False):
+                            cs_halo_cb = gr.Checkbox(label="启用阴影/外发光光晕自动检测（清除立体字残影）", value=True)
+                            cs_halo_sl = gr.Slider(label="光晕检测灵敏度", minimum=0.4, maximum=1.8, step=0.05, value=1.0)
+                            cs_dil_sl = gr.Slider(label="笔画自适应外扩倍率", minimum=0.5, maximum=1.6, step=0.05, value=1.0)
+                            cs_grain_cb = gr.Checkbox(label="启用局部胶片颗粒匹配（消除补全平滑块）", value=True)
+                            cs_bridge_cb = gr.Checkbox(label="演职员表同行水平桥接（清除漏检极窄小字）", value=True)
+                            cs_hisam_cb = gr.Checkbox(label="大号非标题字使用 Hi-SAM 笔画级掩码", value=True)
+
+                        cs_run_btn = gr.Button("执行无字底图修复", variant="primary")
+                        cs_download = gr.File(label="下载无字底图与完整诊断包 (.zip)")
+                        cs_status = gr.Markdown("选择海报与去字范围后开始修复。")
+
+                    with gr.Column(scale=2):
+                        cs_summary_md = gr.Markdown("")
+                        with gr.Tabs():
+                            with gr.Tab("干净无字底图 & 左右对比"):
+                                with gr.Row():
+                                    cs_clean_out = gr.Image(label="最终干净无字底图 (clean_scene.png)", type="numpy")
+                                    cs_cmp_out = gr.Image(label="原图 vs 无字底图 并排对比", type="numpy")
+                            with gr.Tab("标题区域高清局部放大核查"):
+                                cs_closeup_out = gr.Image(
+                                    label="四联局部核查（原图 / 掩码与光晕 / 无字补全 / 重合成回检）",
+                                    type="numpy",
+                                )
+                            with gr.Tab("色彩编码掩码与重合成回检"):
+                                with gr.Row():
+                                    cs_mask_out = gr.Image(
+                                        label="去字掩码叠加（红=标题 / 橙=阴影光晕 / 青=非标题杂字）",
+                                        type="numpy",
+                                    )
+                                    cs_recomp_out = gr.Image(
+                                        label="标题重合成回检（Clean Scene + Title RGBA）",
+                                        type="numpy",
+                                    )
+
+                cs_run_btn.click(
+                    lambda: (None, None, None, None, None, None, "正在构建阴影光晕掩码并执行原生分辨率背景补全，请稍候…"),
+                    inputs=[],
+                    outputs=[cs_clean_out, cs_cmp_out, cs_closeup_out, cs_mask_out, cs_recomp_out, cs_download, cs_status],
+                    queue=False,
+                ).then(
+                    ctrl.run_clean_scene,
+                    inputs=[
+                        cs_upload,
+                        cs_poster,
+                        cs_scope,
+                        cs_backend,
+                        cs_reuse_cb,
+                        cs_halo_cb,
+                        cs_halo_sl,
+                        cs_dil_sl,
+                        cs_grain_cb,
+                        cs_bridge_cb,
+                        cs_hisam_cb,
+                    ],
+                    outputs=[cs_clean_out, cs_cmp_out, cs_closeup_out, cs_mask_out, cs_recomp_out, cs_download, cs_summary_md],
+                    concurrency_limit=1,
+                    concurrency_id="poster_gpu",
+                ).then(
+                    lambda: "无字底图修复已完成，可查看高清局部放大核查或下载 ZIP。",
+                    inputs=[],
+                    outputs=[cs_status],
+                    queue=False,
+                )
+
+            with gr.Tab("5.8 真人影视景深与散景（轨道 1）"):
+                cached_live_choices = ctrl.live_depth_cached_choices()
+                default_cached_live = next(
+                    (p for lbl, p in cached_live_choices if "07_avengers" in lbl),
+                    cached_live_choices[0][1] if cached_live_choices else None,
+                )
+                gr.Markdown(
+                    "### 轨道 1：真人影视剧连续景深分层 + 电影级线性光散景 (`LiveActionDepthEngine`)\n"
+                    "- 严格基于 **无字底图 (`clean_scene.png`)** 运行 `DA3/DA2` 连续深度 + `BiRefNet` 主体轮廓吸附 + 修正 mod-8 的 `Big-LaMa` 局部窄带遮挡补全；\n"
+                    "- 支持 **2.5D 多层 DepthFlow 立体视差**、**零前景漏色分层光学散景 Bokeh（可实时拉焦/换光圈，秒级重渲染免重载模型）** 与 **刚性悬浮标题 + 动态微投影**。"
+                )
+                with gr.Row():
+                    with gr.Column(scale=1, min_width=340):
+                        gr.Markdown("#### 秒开已产出的实测景深结果（免重算）")
+                        ld_cached_dd = gr.Dropdown(
+                            label="已生成的景深成果目录",
+                            choices=cached_live_choices,
+                            value=default_cached_live,
+                        )
+                        ld_load_cached_btn = gr.Button("秒开查看该景深与 2.5D WebGL 效果", variant="primary")
+                        gr.Markdown("---\n#### 或现算任意海报（默认防撕裂保守人物配置）")
+                        ld_poster = gr.Dropdown(label="测试集海报", choices=all_choices, value=default_aid)
+                        ld_upload = gr.Image(label="或上传真人影视海报", type="filepath", height=165)
+                        ld_scene_mode = gr.Radio(
+                            label="场景分层模式",
+                            choices=[
+                                ("人物保守模式（完整主体锁形不切分 — 推荐）", "character"),
+                                ("风景建筑模式（连续 multi-Otsu 深度分层）", "scenic"),
+                            ],
+                            value="character",
+                        )
+                        ld_clean_scope = gr.Radio(
+                            label="优先衔接的无字底图类型",
+                            choices=[("全去字 clean_scene (all_text — 推荐)", "all_text"), ("仅去标题 (title_only)", "title_only")],
+                            value="all_text",
+                        )
+                        ld_depth_model = gr.Radio(
+                            label="连续深度估计模型",
+                            choices=[("DA3-Small（细节更锐利 — 推荐）", "da3_small"), ("DA2-Small（结构稳健）", "da2_small")],
+                            value="da3_small",
+                        )
+                        ld_shift_sl = gr.Slider(
+                            label="最大视差位移比例 (max_shift_ratio，防撕裂建议 0.008)",
+                            minimum=0.004,
+                            maximum=0.025,
+                            step=0.001,
+                            value=0.008,
+                        )
+                        ld_layers_sl = gr.Slider(label="风景模式空间层数（仅 scenic 生效，0=自动）", minimum=0, maximum=4, step=1, value=2)
+                        with gr.Row():
+                            ld_subject_cb = gr.Checkbox(label="BiRefNet 整体前景主体保护", value=True)
+                            ld_shadow_cb = gr.Checkbox(label="标题悬浮微投影", value=False)
+                        ld_vision_assist = gr.Radio(
+                            label="DeepSeek 视觉漏人补查辅助（可选，512px low-detail 单次调用 + 缓存复用）",
+                            choices=[
+                                ("关闭（纯本地）", "off"),
+                                ("省成本模式（仅本地异常触发）", "cost_saver"),
+                                ("逐图辅助模式（每图统一检查一次）", "per_image"),
+                            ],
+                            value="off",
+                        )
+
+                        gr.Markdown("#### 分层虚化控制（艺术强度参数，非真实镜头光圈）")
+                        with gr.Row():
+                            ld_bokeh_cb = gr.Checkbox(label="开启分层虚化", value=False)
+                            ld_webgl_bokeh_cb = gr.Checkbox(label="WebGL 视差联动虚化", value=True)
+                        ld_aperture_sl = gr.Slider(label="虚化强度（艺术控制 0.0–1.0）", minimum=0.0, maximum=1.0, step=0.05, value=0.45)
+                        ld_autofocus_cb = gr.Checkbox(label="自动对焦至主角/近景平面", value=True)
+                        ld_focus_sl = gr.Slider(label="手动焦点平面 z（0=最远，1=最近）", minimum=0.0, maximum=1.0, step=0.02, value=0.68)
+                        ld_shape_radio = gr.Radio(
+                            label="虚化核形状",
+                            choices=[("圆形核 (Disc)", "disc"), ("六边形核 (Hexagon)", "hexagon")],
+                            value="disc",
+                        )
+
+                        ld_run_btn = gr.Button("生成真人影视景深分层与预览", variant="primary")
+                        ld_rerender_btn = gr.Button("仅更新虚化/焦点/位移（免重算深度，<1秒）")
+                        ld_download = gr.File(label="下载完整景深与分层资产包 (.zip)")
+                        ld_status = gr.Markdown("选择真人影视海报后开始构建。")
+
+                    with gr.Column(scale=2):
+                        ld_summary_md = gr.Markdown("")
+                        ld_webgl_out = gr.HTML(label="2.5D 立体景深 WebGL 实时交互（人物层锁形防撕裂）")
+                        with gr.Tabs():
+                            with gr.Tab("成片输出 & 对比"):
+                                ld_dof_out = gr.Image(label="0° 当前成片输出 (dof_bokeh.png)", type="numpy")
+                                ld_rack_out = gr.Image(label="锐利原层 vs 当前输出 对比", type="numpy")
+                            with gr.Tab("多角度立体视差 & 精修深度图"):
+                                ld_parallax_out = gr.Image(label="左 (-10°) / 正 (0°) / 右 (+10°) 立体视差检查", type="numpy")
+                                ld_depth_vis_out = gr.Image(label="精修深度图 (INFERNO: 亮黄=近，暗紫=远)", type="numpy")
+                            with gr.Tab("拆解图层画廊（背景 → 锁形主体 → 悬浮标题）"):
+                                ld_gallery_out = gr.Gallery(label="多层 RGBA 拆解图", columns=4, height=360, object_fit="contain")
+
+                ld_run_btn.click(
+                    lambda: (None, None, None, None, None, [], None, "正在基于无字底图计算连续深度、完整主体锁定与局部遮挡补全…"),
+                    inputs=[],
+                    outputs=[ld_webgl_out, ld_dof_out, ld_rack_out, ld_parallax_out, ld_depth_vis_out, ld_gallery_out, ld_download, ld_status],
+                    queue=False,
+                ).then(
+                    ctrl.run_live_action_depth,
+                    inputs=[
+                        ld_upload,
+                        ld_poster,
+                        ld_scene_mode,
+                        ld_depth_model,
+                        ld_layers_sl,
+                        ld_shift_sl,
+                        ld_subject_cb,
+                        ld_bokeh_cb,
+                        ld_aperture_sl,
+                        ld_autofocus_cb,
+                        ld_focus_sl,
+                        ld_shape_radio,
+                        ld_shadow_cb,
+                        ld_webgl_bokeh_cb,
+                        ld_clean_scope,
+                        ld_vision_assist,
+                    ],
+                    outputs=[
+                        ld_webgl_out,
+                        ld_dof_out,
+                        ld_rack_out,
+                        ld_parallax_out,
+                        ld_depth_vis_out,
+                        ld_gallery_out,
+                        ld_focus_sl,
+                        ld_download,
+                        ld_summary_md,
+                    ],
+                    concurrency_limit=1,
+                    concurrency_id="poster_gpu",
+                ).then(
+                    lambda: "真人影视景深已完成！可拖动上方虚化强度/焦点/位移滑块点击“仅更新虚化/焦点/位移”实时预览。",
+                    inputs=[],
+                    outputs=[ld_status],
+                    queue=False,
+                )
+
+                ld_load_cached_btn.click(
+                    ctrl.load_cached_live_depth,
+                    inputs=[ld_cached_dd, ld_webgl_bokeh_cb],
+                    outputs=[
+                        ld_webgl_out,
+                        ld_dof_out,
+                        ld_rack_out,
+                        ld_parallax_out,
+                        ld_depth_vis_out,
+                        ld_gallery_out,
+                        ld_focus_sl,
+                        ld_shift_sl,
+                        ld_summary_md,
+                    ],
+                )
+
+                ld_rerender_btn.click(
+                    ctrl.rerender_live_bokeh,
+                    inputs=[ld_bokeh_cb, ld_aperture_sl, ld_focus_sl, ld_shape_radio, ld_shift_sl, ld_webgl_bokeh_cb],
+                    outputs=[ld_webgl_out, ld_dof_out, ld_gallery_out],
+                )
+
+            with gr.Tab("5.9 动画番剧景深分层（轨道 2）"):
+                cached_anime_choices = ctrl.anime_depth_cached_choices()
+                default_cached_anime = cached_anime_choices[0][1] if cached_anime_choices else None
+                gr.Markdown(
+                    "### 轨道 2：动画电影与番剧赛璐璐多层摄影台引擎 (`AnimeDepthEngine`)\n"
+                    "- 自动识别 **极简白底/平涂平面 (`graphic_flat`)**、**番剧赛璐璐多平面 (`cel_multiplane`)** 与 **新海诚/吉卜力厚涂风景 (`painterly_scenic`)**；\n"
+                    "- 角色层 100% 刚性赛璐璐卡纸（`allow_depth_warp=False`），白底/纯色海报自动锁平背景并采用无灰斑干净修补，独立锐利主副标题置顶。"
+                )
+                with gr.Row():
+                    with gr.Column(scale=1, min_width=340):
+                        gr.Markdown("#### 秒开已产出的动画景深结果（免重算）")
+                        ad_cached_dd = gr.Dropdown(
+                            label="已生成的动画景深成果目录",
+                            choices=cached_anime_choices,
+                            value=default_cached_anime,
+                        )
+                        ad_load_cached_btn = gr.Button("秒开查看该动画景深与 2.5D WebGL 效果", variant="primary")
+                        gr.Markdown("---\n#### 或现算任意动画电影/番剧海报")
+                        ad_poster = gr.Dropdown(
+                            label="动画测试集海报（17 张）",
+                            choices=anime_choices,
+                            value=anime_choices[0][1] if anime_choices else None,
+                        )
+                        ad_upload = gr.Image(label="或上传动画/番剧海报", type="filepath", height=165)
+                        ad_style_radio = gr.Radio(
+                            label="背景风格判定",
+                            choices=[
+                                ("自动判定（推荐）", "auto"),
+                                ("白底/平涂平面（锁定背景不扭曲）", "graphic_flat"),
+                                ("赛璐璐多平面", "cel_multiplane"),
+                                ("厚涂风光（低频平滑云海深度）", "painterly_scenic"),
+                            ],
+                            value="auto",
+                        )
+                        ad_shift_sl = gr.Slider(
+                            label="最大视差位移比例 (max_shift_ratio)",
+                            minimum=0.004,
+                            maximum=0.020,
+                            step=0.001,
+                            value=0.009,
+                        )
+                        with gr.Row():
+                            ad_multiplane_cb = gr.Checkbox(label="分离角色自动拆为中景/前景双平面", value=True)
+                            ad_shadow_cb = gr.Checkbox(label="标题微投影", value=False)
+                        ad_vision_assist = gr.Radio(
+                            label="DeepSeek 动画漏人/道具补查辅助（可选）",
+                            choices=[
+                                ("关闭（纯本地）", "off"),
+                                ("省成本模式（仅异常触发）", "cost_saver"),
+                                ("逐图辅助模式", "per_image"),
+                            ],
+                            value="off",
+                        )
+                        ad_title_audit = gr.Radio(
+                            label="DeepSeek 标题分割核查与补抠（可选，判断标题是否完整抽出）",
+                            choices=[
+                                ("省成本模式（本地失败/异常时自动补抠 — 推荐）", "cost_saver"),
+                                ("逐图核查模式（每图均做视觉抽检）", "per_image"),
+                                ("关闭（纯本地）", "off"),
+                            ],
+                            value="cost_saver",
+                        )
+                        with gr.Row():
+                            ad_blur_cb = gr.Checkbox(label="开启轻度背景柔焦（默认关，保线稿锐利）", value=False)
+                            ad_webgl_blur_cb = gr.Checkbox(label="WebGL 联动柔焦", value=True)
+                        ad_blur_sl = gr.Slider(label="背景柔焦强度（艺术控制 0.0–1.0）", minimum=0.0, maximum=1.0, step=0.05, value=0.30)
+                        ad_focus_sl = gr.Slider(label="焦点平面 z（0=远，1=近）", minimum=0.0, maximum=1.0, step=0.02, value=0.72)
+
+                        ad_run_btn = gr.Button("生成动画番剧景深分层与预览", variant="primary")
+                        ad_rerender_btn = gr.Button("仅更新柔焦/焦点/位移（<1秒）")
+                        ad_download = gr.File(label="下载动画多层资产包 (.zip)")
+                        ad_status = gr.Markdown("选择动画海报或秒开已产出结果。")
+
+                    with gr.Column(scale=2):
+                        ad_summary_md = gr.Markdown("")
+                        ad_webgl_out = gr.HTML(label="2.5D 赛璐璐多层摄影台 WebGL 预览")
+                        with gr.Tabs():
+                            with gr.Tab("成片输出 & 对比"):
+                                ad_dof_out = gr.Image(label="0° 当前输出", type="numpy")
+                                ad_rack_out = gr.Image(label="锐利赛璐璐叠层 vs 当前输出", type="numpy")
+                            with gr.Tab("多角度视差 & 深度图"):
+                                ad_parallax_out = gr.Image(label="左 (-10°) / 正 (0°) / 右 (+10°) 立体视差检查", type="numpy")
+                                ad_depth_vis_out = gr.Image(label="深度参考图 (INFERNO)", type="numpy")
+                            with gr.Tab("拆解赛璐璐图层画廊"):
+                                ad_gallery_out = gr.Gallery(label="多层 RGBA 拆解图", columns=4, height=360, object_fit="contain")
+
+                ad_run_btn.click(
+                    lambda: (None, None, None, None, None, [], None, "正在执行动画去字底图衔接、风格判定、刚性赛璐璐分层与补全…"),
+                    inputs=[],
+                    outputs=[ad_webgl_out, ad_dof_out, ad_rack_out, ad_parallax_out, ad_depth_vis_out, ad_gallery_out, ad_download, ad_status],
+                    queue=False,
+                ).then(
+                    ctrl.run_anime_depth,
+                    inputs=[
+                        ad_upload,
+                        ad_poster,
+                        ad_style_radio,
+                        ad_multiplane_cb,
+                        ad_shift_sl,
+                        ad_blur_cb,
+                        ad_blur_sl,
+                        ad_shadow_cb,
+                        ad_webgl_blur_cb,
+                        ad_vision_assist,
+                        ad_title_audit,
+                    ],
+                    outputs=[
+                        ad_webgl_out,
+                        ad_dof_out,
+                        ad_rack_out,
+                        ad_parallax_out,
+                        ad_depth_vis_out,
+                        ad_gallery_out,
+                        ad_focus_sl,
+                        ad_download,
+                        ad_summary_md,
+                    ],
+                    concurrency_limit=1,
+                    concurrency_id="poster_gpu",
+                ).then(
+                    lambda: "动画番剧景深分层已完成！",
+                    inputs=[],
+                    outputs=[ad_status],
+                    queue=False,
+                )
+
+                ad_load_cached_btn.click(
+                    ctrl.load_cached_anime_depth,
+                    inputs=[ad_cached_dd, ad_webgl_blur_cb],
+                    outputs=[
+                        ad_webgl_out,
+                        ad_dof_out,
+                        ad_rack_out,
+                        ad_parallax_out,
+                        ad_depth_vis_out,
+                        ad_gallery_out,
+                        ad_focus_sl,
+                        ad_shift_sl,
+                        ad_summary_md,
+                    ],
+                )
+
+                ad_rerender_btn.click(
+                    ctrl.rerender_anime_blur,
+                    inputs=[ad_blur_cb, ad_blur_sl, ad_focus_sl, ad_shift_sl, ad_webgl_blur_cb],
+                    outputs=[ad_webgl_out, ad_dof_out, ad_gallery_out],
+                )
+
             # ==================== TAB 1: V2 Multi-Mode Poster Lab ====================
             with gr.Tab("1. 海报解析与 V2 多模式视差实验室"):
                 with gr.Row():
@@ -1399,8 +2625,8 @@ def create_poster_lab_app(dataset_dir: Optional[Path] = None) -> gr.Blocks:
                     interactive=False,
                 )
 
-            # ==================== TAB 5: Dedicated GPU Typography Matting Engine ====================
-            with gr.Tab("5. 文字专精抠图引擎（GPU Typography Studio）"):
+            # ==================== LEGACY COMPARISON ====================
+            with gr.Tab("6. 旧版全部文字（对照）"):
                 gr.Markdown(
                     "### 海报文字专精抠图引擎（Hi-SAM ViT-L 双专家 GPU 推理 + 自适应高清分块 + CJK 兜底 + Big-LaMa 去色溢）\n"
                     "- 专门针对电影**艺术主标题、演员/主创名单、底部高密度演职员表、宣传语与竖排书法**进行像素级 Straight-Alpha 抠图；\n"

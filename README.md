@@ -6,6 +6,21 @@
 
 ## 当前文字提取入口
 
+**仅电影主副标题的新流程**（不填写片名；固定本机配置）：
+
+```powershell
+python scripts/run_title_single.py --input "海报文件的实际路径"
+```
+
+实验室第 5 页签提供自动主副标题提取与 ZIP 下载；**第 5.5 页签提供独立去标题/无字底图高质量修复**（支持 `title_only` / `all_text` / `non_title_only`）；**第 5.8 页签提供轨道 1 真人影视剧连续景深分层与电影级光学散景**；旧版全部文字功能移至第 6 页签。详细说明见 [主副标题提取说明](docs/TITLE_EXTRACTION.md)、[无字底图修复说明](docs/CLEAN_SCENE_INPAINTING.md) 与 [轨道 1 真人影视景深说明](docs/LIVE_ACTION_DEPTH.md)。
+
+**独立去标题 / 无字底图修复 & 轨道 1 真人影视景深 CLI**：
+
+```powershell
+python scripts/run_clean_scene.py --input "海报文件的实际路径" --scope all_text
+python scripts/run_live_action_depth.py --input 02_lotr_fellowship --aperture 0.58
+```
+
 在已准备好依赖和权重的项目环境中，从仓库根目录执行：
 
 ```powershell
@@ -13,7 +28,7 @@ python scripts/run_typography_single.py --input "海报文件的实际路径" --
 python scripts/launch_lab.py --host 127.0.0.1 --port 7860
 ```
 
-单张结果默认位于 `outputs/typography_single/<asset_id>/`，实验室的第 5 个页签提供文字提取与导出。现有导出包含全部文字 RGBA、按角色分类的 RGBA、Alpha、背景修复图和描述文件；逐个文字对象导出属于待实施改造。
+旧版单张结果默认位于 `outputs/typography_single/<asset_id>/`，现有导出包含全部文字 RGBA、按角色分类的 RGBA、Alpha、背景修复图和描述文件。
 
 **克隆仓库不包含完整运行资源**：Hi-SAM 大权重、第三方源码、海报原图、生成结果与归档包未上传。`requirements.txt` 使用版本下限，并非精确依赖锁文件；历史环境记录不等于在全新环境中重新验证。
 

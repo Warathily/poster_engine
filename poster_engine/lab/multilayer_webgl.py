@@ -137,7 +137,12 @@ def render_multilayer_parallax_view(
         d_map = layer.depth_map_01
         if d_map is None and layer.is_background:
             d_map = stack.background_depth_01
-        if enable_per_layer_depth and (not layer.is_rigid) and d_map is not None:
+        if (
+            enable_per_layer_depth
+            and layer.allow_depth_warp
+            and (not layer.is_rigid)
+            and d_map is not None
+        ):
             d_r = cv2.resize(d_map.astype(np.float32), (tw, th), interpolation=cv2.INTER_LINEAR)
             # Bounded intra-layer depth relief relative to layer base closeness
             delta = np.clip(d_r - float(layer.closeness), -0.22, 0.22) * depth_strength
@@ -190,7 +195,12 @@ def build_multilayer_webgl_html(
             d_map = stack.background_depth_01
 
         depth_uri = ""
-        if enable_bg_depth_warp and (not layer.is_rigid) and d_map is not None:
+        if (
+            enable_bg_depth_warp
+            and layer.allow_depth_warp
+            and (not layer.is_rigid)
+            and d_map is not None
+        ):
             depth_uri = _encode_depth_16bit_rg(d_map, tw, th)
             any_layer_depth = True
 
@@ -201,6 +211,7 @@ def build_multilayer_webgl_html(
                 "closeness": round(float(layer.closeness), 4),
                 "is_bg": bool(layer.is_background),
                 "is_rigid": bool(layer.is_rigid),
+                "allow_depth_warp": bool(layer.allow_depth_warp),
                 "visible": bool(layer.visible),
                 "src": uri,
                 "depth_src": depth_uri,
@@ -544,7 +555,10 @@ def build_multilayer_webgl_html(
     lbl.appendChild(txt);
     const z = document.createElement('span');
     z.className = 'ztag';
-    z.innerHTML = `z=${{item.closeness.toFixed(2)}}` + (item.depth_src ? '<span class="rtag">D</span>' : (item.is_rigid ? '<span class="rtag">R</span>' : ''));
+    const tagHtml = item.depth_src
+      ? '<span class="rtag">D</span>'
+      : (item.is_rigid ? '<span class="rtag">R</span>' : (!item.allow_depth_warp ? '<span class="rtag">L</span>' : ''));
+    z.innerHTML = `z=${{item.closeness.toFixed(2)}}` + tagHtml;
     row.appendChild(lbl);
     row.appendChild(z);
     drawer.appendChild(row);
@@ -590,7 +604,7 @@ def build_multilayer_webgl_html(
       gl.uniform1f(uLayerBaseZ, item.closeness);
       gl.uniform1f(uIsBg, item.is_bg ? 1.0 : 0.0);
 
-      const useD = (!item.is_rigid && item.depthTex && chkLayerDepth.checked) ? 1.0 : 0.0;
+      const useD = (!item.is_rigid && item.allow_depth_warp && item.depthTex && chkLayerDepth.checked) ? 1.0 : 0.0;
       gl.uniform1f(uUseLayerDepth, useD);
       if (useD > 0.5) {{
         gl.activeTexture(gl.TEXTURE1);

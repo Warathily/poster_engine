@@ -129,6 +129,7 @@ class LiveActionDepthConfig:
     title_shadow_offset_px: tuple[int, int] = (0, 6)
 
     # Preview rendering
+    generate_diagnostics: bool = True  # False skips unused CPU preview/parallax_grid renders for fast production export
     preview_yaw_deg: float = 10.0
     preview_pitch_deg: float = 0.0
     preview_max_dim: int = 960
@@ -1278,74 +1279,78 @@ class LiveActionDepthEngine:
                 )
         else:
             bokeh_stack = sharp_stack
-            dof_bokeh_rgb = sharp_stack.composite_rgb()
+            dof_bokeh_rgb = sharp_stack.composite_rgb() if cfg.generate_diagnostics else clean_scene_rgb
         bokeh_ms = (time.perf_counter() - t_b) * 1000.0
 
-        # 7. Build Visual Diagnostic Panels (preview scaled to <= preview_max_dim for speed & low RAM)
-        sharp_comp = sharp_stack.composite_rgb()
-        p_max = max(256, int(cfg.preview_max_dim))
-        scale_p = min(1.0, float(p_max) / float(max(h, w)))
-        pw, ph = max(64, int(round(w * scale_p))), max(64, int(round(h * scale_p)))
-        sep = np.full((ph, 4, 3), 24, dtype=np.uint8)
+        # 7. Build Visual Diagnostic Panels (skipped in compact production mode to save CPU & RAM)
+        if cfg.generate_diagnostics:
+            sharp_comp = sharp_stack.composite_rgb()
+            p_max = max(256, int(cfg.preview_max_dim))
+            scale_p = min(1.0, float(p_max) / float(max(h, w)))
+            pw, ph = max(64, int(round(w * scale_p))), max(64, int(round(h * scale_p)))
+            sep = np.full((ph, 4, 3), 24, dtype=np.uint8)
 
-        def _rs(im: np.ndarray) -> np.ndarray:
-            return cv2.resize(im, (pw, ph), interpolation=cv2.INTER_AREA) if scale_p < 1.0 else im
+            def _rs(im: np.ndarray) -> np.ndarray:
+                return cv2.resize(im, (pw, ph), interpolation=cv2.INTER_AREA) if scale_p < 1.0 else im
 
-        cur_lbl = (
-            f"2. Layered Blur (Focus z={focus_z:.2f}, Blur={cfg.aperture:.2f})"
-            if (cfg.enable_optical_bokeh and cfg.aperture > 1e-3)
-            else "2. Sharp Output (Blur Off)"
-        )
-        panels = [
-            _label_strip(_rs(sharp_comp), "1. Sharp Stack (All-in-Focus)"),
-            sep,
-            _label_strip(_rs(dof_bokeh_rgb), cur_lbl),
-        ]
-        if alt_bokeh_rgb is not None:
-            panels.extend([sep, _label_strip(_rs(alt_bokeh_rgb), f"3. Alt Focus (z={alt_focus_z:.2f})")])
-        rack_panel = np.concatenate(panels, axis=1)
+            cur_lbl = (
+                f"2. Layered Blur (Focus z={focus_z:.2f}, Blur={cfg.aperture:.2f})"
+                if (cfg.enable_optical_bokeh and cfg.aperture > 1e-3)
+                else "2. Sharp Output (Blur Off)"
+            )
+            panels = [
+                _label_strip(_rs(sharp_comp), "1. Sharp Stack (All-in-Focus)"),
+                sep,
+                _label_strip(_rs(dof_bokeh_rgb), cur_lbl),
+            ]
+            if alt_bokeh_rgb is not None:
+                panels.extend([sep, _label_strip(_rs(alt_bokeh_rgb), f"3. Alt Focus (z={alt_focus_z:.2f})")])
+            rack_panel = np.concatenate(panels, axis=1)
 
-        # Render 3-angle stereo parallax grid using target_stack
-        from poster_engine.lab.multilayer_webgl import render_multilayer_parallax_view
+            # Render 3-angle stereo parallax grid using target_stack
+            from poster_engine.lab.multilayer_webgl import render_multilayer_parallax_view
 
-        target_stack = bokeh_stack if cfg.enable_optical_bokeh else sharp_stack
-        grid_dim = min(p_max, 840)
-        p_left = render_multilayer_parallax_view(
-            target_stack,
-            yaw_deg=-abs(cfg.preview_yaw_deg),
-            pitch_deg=cfg.preview_pitch_deg,
-            max_shift_ratio=cfg.max_shift_ratio,
-            focus_depth=focus_z,
-            preview_max_dim=grid_dim,
-        )
-        p_center = render_multilayer_parallax_view(
-            target_stack,
-            yaw_deg=0.0,
-            pitch_deg=0.0,
-            max_shift_ratio=cfg.max_shift_ratio,
-            focus_depth=focus_z,
-            preview_max_dim=grid_dim,
-        )
-        p_right = render_multilayer_parallax_view(
-            target_stack,
-            yaw_deg=abs(cfg.preview_yaw_deg),
-            pitch_deg=cfg.preview_pitch_deg,
-            max_shift_ratio=cfg.max_shift_ratio,
-            focus_depth=focus_z,
-            preview_max_dim=grid_dim,
-        )
-        gh = p_center.shape[0]
-        gsep = np.full((gh, 4, 3), 24, dtype=np.uint8)
-        parallax_grid = np.concatenate(
-            [
-                _label_strip(p_left, f"Left (-{abs(cfg.preview_yaw_deg):.0f} deg)"),
-                gsep,
-                _label_strip(p_center, "Center (0 deg)"),
-                gsep,
-                _label_strip(p_right, f"Right (+{abs(cfg.preview_yaw_deg):.0f} deg)"),
-            ],
-            axis=1,
-        )
+            target_stack = bokeh_stack if cfg.enable_optical_bokeh else sharp_stack
+            grid_dim = min(p_max, 840)
+            p_left = render_multilayer_parallax_view(
+                target_stack,
+                yaw_deg=-abs(cfg.preview_yaw_deg),
+                pitch_deg=cfg.preview_pitch_deg,
+                max_shift_ratio=cfg.max_shift_ratio,
+                focus_depth=focus_z,
+                preview_max_dim=grid_dim,
+            )
+            p_center = render_multilayer_parallax_view(
+                target_stack,
+                yaw_deg=0.0,
+                pitch_deg=0.0,
+                max_shift_ratio=cfg.max_shift_ratio,
+                focus_depth=focus_z,
+                preview_max_dim=grid_dim,
+            )
+            p_right = render_multilayer_parallax_view(
+                target_stack,
+                yaw_deg=abs(cfg.preview_yaw_deg),
+                pitch_deg=cfg.preview_pitch_deg,
+                max_shift_ratio=cfg.max_shift_ratio,
+                focus_depth=focus_z,
+                preview_max_dim=grid_dim,
+            )
+            gh = p_center.shape[0]
+            gsep = np.full((gh, 4, 3), 24, dtype=np.uint8)
+            parallax_grid = np.concatenate(
+                [
+                    _label_strip(p_left, f"Left (-{abs(cfg.preview_yaw_deg):.0f} deg)"),
+                    gsep,
+                    _label_strip(p_center, "Center (0 deg)"),
+                    gsep,
+                    _label_strip(p_right, f"Right (+{abs(cfg.preview_yaw_deg):.0f} deg)"),
+                ],
+                axis=1,
+            )
+        else:
+            rack_panel = np.zeros((1, 1, 3), dtype=np.uint8)
+            parallax_grid = np.zeros((1, 1, 3), dtype=np.uint8)
 
         total_ms = (time.perf_counter() - started) * 1000.0
         metrics = {

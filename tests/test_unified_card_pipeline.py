@@ -19,8 +19,13 @@ from poster_engine.card_bundle import (
     load_card_bundle_as_stack,
     validate_card_bundle,
 )
-from poster_engine.card_pipeline import UnifiedCardConfig, UnifiedCardPipeline, _clean_dir_matches_source
-from poster_engine.io_utils import compute_sha256, write_image_rgb, write_image_rgba, write_json
+from poster_engine.card_pipeline import (
+    UnifiedCardConfig,
+    UnifiedCardPipeline,
+    _clean_dir_matches_source,
+    _prepare_working_image,
+)
+from poster_engine.io_utils import compute_sha256, read_image_rgb, write_image_rgb, write_image_rgba, write_json
 from poster_engine.layers.graphic_flat_depth import (
     GraphicFlatConfig,
     GraphicFlatDepthEngine,
@@ -284,6 +289,8 @@ class TestUnifiedCardPipeline(unittest.TestCase):
                 self.assertIn("card_manifest.json", names)
                 self.assertIn("masks/title_foil_mask.png", names)
                 self.assertIn("masks/subject_rim_mask.png", names)
+                self.assertEqual(zf.getinfo("card_manifest.json").compress_type, zipfile.ZIP_DEFLATED)
+                self.assertEqual(zf.getinfo("masks/title_foil_mask.png").compress_type, zipfile.ZIP_STORED)
 
             reloaded_stack, manifest = load_card_bundle_as_stack(bdir)
             self.assertEqual(manifest["protocol_version"], CARD_BUNDLE_PROTOCOL_VERSION)
@@ -353,6 +360,90 @@ class TestUnifiedCardPipeline(unittest.TestCase):
             self.assertTrue(res.bundle_valid, res.validation_errors)
             self.assertTrue(res.zip_path is not None and res.zip_path.is_file())
             self.assertIsNotNone(res.manifest["masks"]["title_foil_mask"])
+
+    def test_prepare_working_image_downscales_oversized_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            small_p = tmp_p / "small.png"
+            big_p = tmp_p / "big.png"
+            write_image_rgb(small_p, np.full((300, 200, 3), 120, dtype=np.uint8))
+            write_image_rgb(big_p, np.full((600, 400, 3), 80, dtype=np.uint8))
+
+            out_small, scaled_small = _prepare_working_image(small_p, 400)
+            self.assertFalse(scaled_small)
+            self.assertEqual(out_small, small_p)
+
+            out_big, scaled_big = _prepare_working_image(big_p, 300)
+            self.assertTrue(scaled_big)
+            resized = read_image_rgb(out_big)
+            self.assertEqual(resized.shape[:2], (300, 200))
+
+    def test_compact_production_bundle_and_standalone_diagnostics_module(self) -> None:
+        from poster_engine.diagnostics import generate_bundle_diagnostics, inspect_card_bundle_zip
+
+        h, w = 180, 120
+        bg_rgb = np.full((h, w, 3), (45, 70, 110), dtype=np.uint8)
+        bg_rgba = np.concatenate([bg_rgb, np.full((h, w, 1), 255, dtype=np.uint8)], axis=-1)
+        fg_rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        fg_rgba[40:130, 30:90, :3] = (230, 190, 140)
+        fg_rgba[40:130, 30:90, 3] = 255
+        title_rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        title_rgba[140:168, 16:104, :3] = (255, 225, 80)
+        title_rgba[140:168, 16:104, 3] = 255
+        subj_alpha = fg_rgba[:, :, 3].astype(np.float32) / 255.0
+
+        stack = MultiLayerStack(
+            canvas_width=w,
+            canvas_height=h,
+            layers=[
+                ParallaxLayer(name="bg_scene", rgba=bg_rgba, closeness=0.15, is_background=True, is_rigid=False, allow_depth_warp=False),
+                ParallaxLayer(name="fg_subject", rgba=fg_rgba, closeness=0.65, is_background=False, is_rigid=False, allow_depth_warp=False),
+                ParallaxLayer(name="title_foreground", rgba=title_rgba, closeness=0.96, is_background=False, is_rigid=True, allow_depth_warp=False),
+            ],
+            source_type="test_compact",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            src_p = tmp_p / "poster.png"
+            write_image_rgb(src_p, bg_rgb)
+            bdir = tmp_p / "compact_bundle"
+            out = CardAssetBundleExporter.export(
+                bdir,
+                asset_id="compact_test",
+                source_path=src_p,
+                layer_stack=stack,
+                routing_dict=TrackRouteDecision(requested_track="auto", selected_track="anime").to_dict(),
+                track="anime",
+                focus_depth=0.65,
+                subject_alpha=subj_alpha,
+                include_diagnostics=False,
+                pack_zip=True,
+            )
+            ok, errs = validate_card_bundle(bdir)
+            self.assertTrue(ok, errs)
+            self.assertEqual(out["manifest"]["bundle_profile"], "production")
+            self.assertFalse((bdir / "preview").exists())
+            self.assertFalse((bdir / "scene").exists())
+            self.assertFalse((bdir / "source").exists())
+
+            with zipfile.ZipFile(out["zip_path"]) as zf:
+                names = set(zf.namelist())
+                self.assertIn("card_manifest.json", names)
+                self.assertIn("layers/00_bg_scene.png", names)
+                self.assertIn("masks/title_foil_mask.png", names)
+                self.assertFalse(any(n.startswith(("preview/", "scene/", "source/")) for n in names))
+
+            # Standalone diagnostics module generates previews on demand without polluting bundle
+            diag = generate_bundle_diagnostics(bdir, preview_max_dim=256)
+            self.assertTrue(diag["bundle_valid"])
+            self.assertTrue(Path(diag["files"]["parallax_grid"]).is_file())
+            self.assertTrue(Path(diag["files"]["layers_contact_sheet"]).is_file())
+            self.assertTrue(Path(diag["files"]["dof_bokeh"]).is_file())
+            self.assertFalse((bdir / "preview").exists())
+
+            # Also supports inspecting directly from a compact .zip archive
+            diag_zip = inspect_card_bundle_zip(out["zip_path"], output_dir=tmp_p / "zip_qa", preview_max_dim=256)
+            self.assertTrue(Path(diag_zip["files"]["parallax_grid"]).is_file())
 
 
 if __name__ == "__main__":

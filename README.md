@@ -4,7 +4,19 @@
 
 仓库地址：https://github.com/Warathily/poster_engine
 
-## 统一闪卡一键入口（推荐 · Protocol v2.1.0）
+## 极简前端界面：闪卡工坊 (`Poster Card Studio`，推荐新手使用)
+
+基于 React + Vite + Tailwind CSS + shadcn/ui（Radix UI）构建的极简前端，主页面仅保留**上传海报 → 生成 → 下载标准 `.zip` 资源包**，所有高级解析与分层参数均收纳在独立的**设置**页中并自动持久化：
+
+```powershell
+# 首次构建前端静态资源（仅需执行一次或修改前端代码后执行）
+cd frontend && npm install && npm run build && cd ..
+
+# 一键启动极简闪卡工坊（浏览器访问 http://127.0.0.1:7868）
+F:\CondaEnvs\poster_engine_venv\Scripts\python.exe scripts/launch_studio.py --host 127.0.0.1 --port 7868
+```
+
+## 统一闪卡一键入口（命令行 · Protocol v2.1.0）
 
 已将主副标题提取、原生 1:1 无字底图修复、**自动三轨道路由（轨道 1 真人 / 轨道 2 动画 / 轨道 3 平面图形防变形兜底）** 与 **标准闪卡资源包 v2.1.0（含烫金/全息光学遮罩 + 校验 + ZIP）** 收口为单一入口：
 

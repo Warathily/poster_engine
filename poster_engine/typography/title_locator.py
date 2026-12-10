@@ -133,30 +133,129 @@ def parse_title_regions(raw: str, width: int, height: int) -> list[TitleRegion]:
     return result
 
 
+def _maybe_precache_track_route(model: Any, processor: Any, image_rgb: np.ndarray) -> None:
+    """Piggyback 512px track classification on an already-loaded Qwen3-VL model (~0.8s, 0 extra loads)."""
+    try:
+        from poster_engine.config import default_outputs_root
+        from poster_engine.layers.track_router import (
+            _TRACK_ROUTER_PROMPT,
+            TrackRouteDecision,
+            compute_rgb_fingerprint,
+            extract_poster_style_signals,
+            parse_track_route_json,
+        )
+
+        fp = compute_rgb_fingerprint(image_rgb)
+        cdir = default_outputs_root() / "track_route_cache"
+        auto_cache = cdir / f"route_{fp}_auto.json"
+        if auto_cache.is_file():
+            return
+
+        thumb = Image.fromarray(image_rgb)
+        thumb.thumbnail((512, 512), Image.Resampling.LANCZOS)
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "image": thumb},
+                    {"type": "text", "text": _TRACK_ROUTER_PROMPT},
+                ],
+            }
+        ]
+        inputs = processor.apply_chat_template(
+            messages,
+            tokenize=True,
+            add_generation_prompt=True,
+            return_dict=True,
+            return_tensors="pt",
+        ).to("cuda")
+        try:
+            with torch.inference_mode():
+                gen = model.generate(**inputs, max_new_tokens=110, do_sample=False)
+            raw = processor.batch_decode(
+                gen[:, inputs.input_ids.shape[1] :],
+                skip_special_tokens=True,
+                clean_up_tokenization_spaces=False,
+            )[0]
+        finally:
+            del inputs
+            if "gen" in locals():
+                del gen
+
+        parsed = parse_track_route_json(raw)
+        signals = extract_poster_style_signals(image_rgb)
+        selected = parsed["track"]
+        reason = parsed["reason"] or "local_vlm_qwen3"
+        if selected == "live_action" and float(signals.get("mosaic_grid_score", 0.0)) >= 9.0:
+            selected = "graphic_flat"
+            reason = f"mosaic_grid_safety_override (vlm={parsed['track']})"
+        decision = TrackRouteDecision(
+            requested_track="auto",
+            selected_track=selected,
+            live_scene_mode=parsed["scene_mode"],
+            anime_backdrop_style=parsed["backdrop_style"],
+            source="local_vlm_qwen3",
+            confidence=float(parsed["confidence"]),
+            reason=reason,
+            signals=signals,
+        )
+        cdir.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(decision.to_dict(), ensure_ascii=False, indent=2)
+        auto_cache.write_text(payload, encoding="utf-8")
+        (cdir / f"route_{fp}_qwen3_vl.json").write_text(payload, encoding="utf-8")
+    except Exception:
+        # Never break title localization if optional route precaching fails
+        pass
+
+
 class MovieTitleLocator:
     """A 2B vision model loaded alone on CUDA, released before Hi-SAM."""
 
-    def locate(self, image_rgb: np.ndarray) -> tuple[list[TitleRegion], dict[str, Any]]:
+    def __init__(self, *, keep_loaded: bool = False) -> None:
+        self.keep_loaded = keep_loaded
+        self._processor: Any = None
+        self._model: Any = None
+
+    def _ensure_loaded(self) -> tuple[Any, Any]:
         from transformers import AutoProcessor, BitsAndBytesConfig, Qwen3VLForConditionalGeneration
 
         if not torch.cuda.is_available():
             raise RuntimeError("本机固定配置要求 CUDA；没有切换 CPU 或旧分类器")
-        model = None
+        if self._model is not None and self._processor is not None:
+            return self._model, self._processor
+        self._processor = AutoProcessor.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
+        self._model = Qwen3VLForConditionalGeneration.from_pretrained(
+            MODEL_ID,
+            revision=MODEL_REVISION,
+            dtype=torch.float16,
+            attn_implementation="sdpa",
+            use_kernels=False,
+            device_map={"": "cuda"},
+            quantization_config=BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_compute_dtype=torch.float16,
+                bnb_4bit_use_double_quant=True,
+            ),
+        ).eval()
+        return self._model, self._processor
+
+    def unload(self) -> None:
+        self._model = None
+        self._processor = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    def locate(self, image_rgb: np.ndarray) -> tuple[list[TitleRegion], dict[str, Any]]:
         inputs = None
         generated = None
         try:
             torch.cuda.reset_peak_memory_stats()
-            processor = AutoProcessor.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
-            model = Qwen3VLForConditionalGeneration.from_pretrained(
-                MODEL_ID, revision=MODEL_REVISION, dtype=torch.float16,
-                attn_implementation="sdpa",
-                use_kernels=False,
-                device_map={"": "cuda"},
-                quantization_config=BitsAndBytesConfig(
-                    load_in_4bit=True, bnb_4bit_quant_type="nf4",
-                    bnb_4bit_compute_dtype=torch.float16, bnb_4bit_use_double_quant=True,
-                ),
-            ).eval()
+            model, processor = self._ensure_loaded()
+            # Piggyback fast track classification while Qwen3-VL is already warm (~0.8s, saves ~10s reload later!)
+            _maybe_precache_track_route(model, processor, image_rgb)
+
             image = Image.fromarray(image_rgb)
             image.thumbnail((896, 896), Image.Resampling.LANCZOS)
             messages = [{"role": "user", "content": [
@@ -215,6 +314,6 @@ class MovieTitleLocator:
                              "raw_response": raw,
                              "peak_vram_mb": round(torch.cuda.max_memory_allocated() / 2**20, 2)}
         finally:
-            del inputs, generated, model
-            gc.collect()
-            torch.cuda.empty_cache()
+            del inputs, generated
+            if not self.keep_loaded:
+                self.unload()

@@ -37,7 +37,7 @@ def read_image_rgba(path: Path) -> np.ndarray:
         return np.asarray(rgba, dtype=np.uint8)
 
 
-def write_image_rgb(path: Path, rgb: np.ndarray, quality: int = 95) -> Path:
+def write_image_rgb(path: Path, rgb: np.ndarray, quality: int = 95, compress_level: int = 1) -> Path:
     """Write a uint8 RGB numpy array to disk safely on Unicode paths."""
     path.parent.mkdir(parents=True, exist_ok=True)
     ext = path.suffix.lower()
@@ -45,23 +45,23 @@ def write_image_rgb(path: Path, rgb: np.ndarray, quality: int = 95) -> Path:
     if ext in (".jpg", ".jpeg"):
         img.save(path, format="JPEG", quality=quality)
     else:
-        img.save(path, format="PNG")
+        img.save(path, format="PNG", compress_level=compress_level)
     return path
 
 
-def write_image_rgba(path: Path, rgba: np.ndarray) -> Path:
+def write_image_rgba(path: Path, rgba: np.ndarray, compress_level: int = 1) -> Path:
     """Write a uint8 Straight-Alpha RGBA numpy array (H, W, 4) as PNG safely on Unicode paths."""
     path.parent.mkdir(parents=True, exist_ok=True)
     arr = np.clip(rgba, 0, 255).astype(np.uint8)
-    Image.fromarray(arr, mode="RGBA").save(path, format="PNG")
+    Image.fromarray(arr, mode="RGBA").save(path, format="PNG", compress_level=compress_level)
     return path
 
 
-def write_mask_uint8(path: Path, mask: np.ndarray) -> Path:
+def write_mask_uint8(path: Path, mask: np.ndarray, compress_level: int = 1) -> Path:
     """Write a single-channel uint8 grayscale mask [0, 255] as PNG."""
     path.parent.mkdir(parents=True, exist_ok=True)
     arr = np.clip(mask, 0, 255).astype(np.uint8)
-    Image.fromarray(arr, mode="L").save(path, format="PNG")
+    Image.fromarray(arr, mode="L").save(path, format="PNG", compress_level=compress_level)
     return path
 
 

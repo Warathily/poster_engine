@@ -87,6 +87,7 @@ class GraphicFlatConfig:
     title_shadow_offset_px: tuple[int, int] = (0, 5)
 
     # Preview & VRAM discipline
+    generate_diagnostics: bool = True  # False skips unused CPU preview/parallax_grid renders for fast production export
     preview_yaw_deg: float = 10.0
     preview_pitch_deg: float = 0.0
     preview_max_dim: int = 960
@@ -463,57 +464,63 @@ class GraphicFlatDepthEngine:
         )
         # Graphic posters stay razor-sharp (no artificial bokeh blur)
         bokeh_stack = sharp_stack
-        composite_rgb = sharp_stack.composite_rgb()
-        depth_vis = colorize_depth_closeness(closeness_map)
+        if cfg.generate_diagnostics:
+            composite_rgb = sharp_stack.composite_rgb()
+            depth_vis = colorize_depth_closeness(closeness_map)
 
-        # 4. Comparison & stereo strip previews
-        pw = min(w, cfg.preview_max_dim)
-        ph = max(64, int(round(h * (pw / float(w)))))
-        left_p = cv2.resize(clean_scene_rgb, (pw, ph), interpolation=cv2.INTER_AREA)
-        right_p = cv2.resize(composite_rgb, (pw, ph), interpolation=cv2.INTER_AREA)
-        rack_panel = np.concatenate(
-            [
-                self._annotate(left_p, "Clean Graphic Backdrop"),
-                self._annotate(right_p, f"Track 3 Rigid Card ({graphic_mode})"),
-            ],
-            axis=1,
-        )
+            # 4. Comparison & stereo strip previews
+            pw = min(w, cfg.preview_max_dim)
+            ph = max(64, int(round(h * (pw / float(w)))))
+            left_p = cv2.resize(clean_scene_rgb, (pw, ph), interpolation=cv2.INTER_AREA)
+            right_p = cv2.resize(composite_rgb, (pw, ph), interpolation=cv2.INTER_AREA)
+            rack_panel = np.concatenate(
+                [
+                    self._annotate(left_p, "Clean Graphic Backdrop"),
+                    self._annotate(right_p, f"Track 3 Rigid Card ({graphic_mode})"),
+                ],
+                axis=1,
+            )
 
-        p_left = render_multilayer_parallax_view(
-            sharp_stack,
-            yaw_deg=-cfg.preview_yaw_deg,
-            pitch_deg=cfg.preview_pitch_deg,
-            max_shift_ratio=cfg.max_shift_ratio,
-            focus_depth=focus_z,
-            enable_per_layer_depth=False,
-            preview_max_dim=cfg.preview_max_dim,
-        )
-        p_center = render_multilayer_parallax_view(
-            sharp_stack,
-            yaw_deg=0.0,
-            pitch_deg=0.0,
-            max_shift_ratio=cfg.max_shift_ratio,
-            focus_depth=focus_z,
-            enable_per_layer_depth=False,
-            preview_max_dim=cfg.preview_max_dim,
-        )
-        p_right = render_multilayer_parallax_view(
-            sharp_stack,
-            yaw_deg=cfg.preview_yaw_deg,
-            pitch_deg=cfg.preview_pitch_deg,
-            max_shift_ratio=cfg.max_shift_ratio,
-            focus_depth=focus_z,
-            enable_per_layer_depth=False,
-            preview_max_dim=cfg.preview_max_dim,
-        )
-        parallax_grid = np.concatenate(
-            [
-                self._annotate(p_left, f"Left ({-cfg.preview_yaw_deg:+.0f} deg)"),
-                self._annotate(p_center, "Center (0 deg)"),
-                self._annotate(p_right, f"Right ({+cfg.preview_yaw_deg:+.0f} deg)"),
-            ],
-            axis=1,
-        )
+            p_left = render_multilayer_parallax_view(
+                sharp_stack,
+                yaw_deg=-cfg.preview_yaw_deg,
+                pitch_deg=cfg.preview_pitch_deg,
+                max_shift_ratio=cfg.max_shift_ratio,
+                focus_depth=focus_z,
+                enable_per_layer_depth=False,
+                preview_max_dim=cfg.preview_max_dim,
+            )
+            p_center = render_multilayer_parallax_view(
+                sharp_stack,
+                yaw_deg=0.0,
+                pitch_deg=0.0,
+                max_shift_ratio=cfg.max_shift_ratio,
+                focus_depth=focus_z,
+                enable_per_layer_depth=False,
+                preview_max_dim=cfg.preview_max_dim,
+            )
+            p_right = render_multilayer_parallax_view(
+                sharp_stack,
+                yaw_deg=cfg.preview_yaw_deg,
+                pitch_deg=cfg.preview_pitch_deg,
+                max_shift_ratio=cfg.max_shift_ratio,
+                focus_depth=focus_z,
+                enable_per_layer_depth=False,
+                preview_max_dim=cfg.preview_max_dim,
+            )
+            parallax_grid = np.concatenate(
+                [
+                    self._annotate(p_left, f"Left ({-cfg.preview_yaw_deg:+.0f} deg)"),
+                    self._annotate(p_center, "Center (0 deg)"),
+                    self._annotate(p_right, f"Right ({+cfg.preview_yaw_deg:+.0f} deg)"),
+                ],
+                axis=1,
+            )
+        else:
+            composite_rgb = clean_scene_rgb
+            depth_vis = np.zeros((1, 1, 3), dtype=np.uint8)
+            rack_panel = np.zeros((1, 1, 3), dtype=np.uint8)
+            parallax_grid = np.zeros((1, 1, 3), dtype=np.uint8)
 
         total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
         n_spatial = 2 if graphic_mode == "graphic_emblem_2plane" else 1

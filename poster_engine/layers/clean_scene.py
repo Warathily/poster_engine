@@ -1282,6 +1282,9 @@ def merge_title_extraction_with_rescue(
     }
 
 
+_LAMA_CPU_POOL: dict[str, Any] = {"inst": None}
+
+
 class PosterCleanSceneEngine:
     """High-resolution local-crop poster title/text removal & clean scene reconstruction engine."""
 
@@ -1301,9 +1304,23 @@ class PosterCleanSceneEngine:
         if self._lama is not None and self._lama_device == target:
             return target
         self.unload_gpu_models()
+        pooled = _LAMA_CPU_POOL.get("inst")
+        if pooled is not None:
+            try:
+                if hasattr(pooled, "model"):
+                    pooled.model.to(target)
+                if hasattr(pooled, "device"):
+                    pooled.device = target
+                self._lama = pooled
+                self._lama_device = target
+                return target
+            except Exception:
+                _LAMA_CPU_POOL["inst"] = None
         from simple_lama_inpainting import SimpleLama
 
-        self._lama = SimpleLama(device=target)
+        inst = SimpleLama(device=target)
+        _LAMA_CPU_POOL["inst"] = inst
+        self._lama = inst
         self._lama_device = target
         return target
 
@@ -1783,6 +1800,8 @@ class PosterCleanSceneEngine:
         title_engine: Optional[Any] = None,
         title_auditor: Optional[Any] = None,
         vision_budget: Optional[Any] = None,
+        prelocated: Optional[tuple[list[Any], dict[str, Any]]] = None,
+        prelocated_error: Optional[str] = None,
     ) -> tuple[CleanSceneResult, Optional[Any], dict[str, Any]]:
         """Run MovieTitleEngine -> optional DeepSeek Vision title split audit & guided Hi-SAM rescue -> clean_scene.
 
@@ -1798,12 +1817,16 @@ class PosterCleanSceneEngine:
         h, w = image_rgb.shape[:2]
         engine = title_engine or MovieTitleEngine()
         title_res = None
-        local_err: Optional[str] = None
-        try:
-            title_res = engine.extract(image_rgb)
-        except Exception as exc:
-            local_err = f"{type(exc).__name__}: {exc}"
-            title_res = None
+        local_err: Optional[str] = prelocated_error
+        if prelocated_error is None:
+            try:
+                if prelocated is not None:
+                    title_res = engine.extract_from_located(image_rgb, prelocated[0], prelocated[1])
+                else:
+                    title_res = engine.extract(image_rgb)
+            except Exception as exc:
+                local_err = f"{type(exc).__name__}: {exc}"
+                title_res = None
 
         audit_meta: dict[str, Any] = {"source": "skipped", "reason": "mode_off", "rescued": False}
         va_cfg = title_audit_cfg if title_audit_cfg is not None else VisionAssistConfig(mode="off")
@@ -1855,11 +1878,19 @@ class PosterCleanSceneEngine:
                 cfg=cfg,
             )
         else:
+            # Safety guard: if neither local MovieTitleEngine nor optional title rescue
+            # could extract a valid title layer, do NOT run `all_text` erasure on the
+            # unextracted title — preserve the original poster artwork intact so the
+            # movie title is never silently wiped off the card!
+            from dataclasses import replace
+
+            safe_cfg = replace(cfg, removal_scope="title_only") if cfg is not None else CleanSceneConfig(removal_scope="title_only")
             clean_res = self.clean_from_title_layer(
                 image_rgb,
                 np.zeros((h, w, 4), dtype=np.uint8),
-                cfg=cfg,
+                cfg=safe_cfg,
             )
+            audit_meta["title_erasure_prevented"] = True
 
         clean_res.report["title_audit"] = audit_meta
         return clean_res, title_res, audit_meta
@@ -1871,29 +1902,34 @@ class PosterCleanSceneEngine:
         result: CleanSceneResult,
         *,
         title_dir: Optional[Path] = None,
+        include_diagnostics: bool = True,
     ) -> Path:
-        """Export clean scene PNG, masks, diagnostic panels, and structured manifest JSON."""
+        """Export clean scene PNG, optional diagnostic panels, and structured manifest JSON."""
         out_dir.mkdir(parents=True, exist_ok=True)
-        files = {
+        files: dict[str, Optional[str]] = {
             "clean_scene": "clean_scene.png",
             "removal_mask": "removal_mask.png",
-            "title_removal_mask": "title_removal_mask.png",
-            "extra_text_removal_mask": "extra_text_removal_mask.png",
-            "halo_extension_mask": "halo_extension_mask.png",
-            "mask_overlay": "mask_overlay.png",
-            "recomposited": "recomposited.png",
-            "clean_comparison": "clean_comparison.png",
-            "clean_closeup": "clean_closeup.png",
         }
-        write_image_rgb(out_dir / files["clean_scene"], result.clean_scene_rgb)
-        write_mask_uint8(out_dir / files["removal_mask"], result.final_removal_mask)
-        write_mask_uint8(out_dir / files["title_removal_mask"], result.title_removal_mask)
-        write_mask_uint8(out_dir / files["extra_text_removal_mask"], result.extra_text_removal_mask)
-        write_mask_uint8(out_dir / files["halo_extension_mask"], result.halo_extension_mask)
-        write_image_rgb(out_dir / files["mask_overlay"], result.mask_overlay_rgb)
-        write_image_rgb(out_dir / files["recomposited"], result.recomposited_rgb)
-        write_image_rgb(out_dir / files["clean_comparison"], result.comparison_panel_rgb)
-        write_image_rgb(out_dir / files["clean_closeup"], result.closeup_panel_rgb)
+        write_image_rgb(out_dir / "clean_scene.png", result.clean_scene_rgb)
+        write_mask_uint8(out_dir / "removal_mask.png", result.final_removal_mask)
+        if include_diagnostics:
+            diag_files = {
+                "title_removal_mask": "title_removal_mask.png",
+                "extra_text_removal_mask": "extra_text_removal_mask.png",
+                "halo_extension_mask": "halo_extension_mask.png",
+                "mask_overlay": "mask_overlay.png",
+                "recomposited": "recomposited.png",
+                "clean_comparison": "clean_comparison.png",
+                "clean_closeup": "clean_closeup.png",
+            }
+            files.update(diag_files)
+            write_mask_uint8(out_dir / diag_files["title_removal_mask"], result.title_removal_mask)
+            write_mask_uint8(out_dir / diag_files["extra_text_removal_mask"], result.extra_text_removal_mask)
+            write_mask_uint8(out_dir / diag_files["halo_extension_mask"], result.halo_extension_mask)
+            write_image_rgb(out_dir / diag_files["mask_overlay"], result.mask_overlay_rgb)
+            write_image_rgb(out_dir / diag_files["recomposited"], result.recomposited_rgb)
+            write_image_rgb(out_dir / diag_files["clean_comparison"], result.comparison_panel_rgb)
+            write_image_rgb(out_dir / diag_files["clean_closeup"], result.closeup_panel_rgb)
 
         manifest_path = out_dir / "clean_scene_manifest.json"
         payload = {

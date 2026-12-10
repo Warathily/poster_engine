@@ -125,6 +125,7 @@ class AnimeDepthConfig:
     title_shadow_offset_px: tuple[int, int] = (0, 5)
 
     # Preview & VRAM discipline
+    generate_diagnostics: bool = True  # False skips unused CPU preview/parallax_grid renders for fast production export
     preview_yaw_deg: float = 10.0
     preview_pitch_deg: float = 0.0
     preview_max_dim: int = 960
@@ -883,57 +884,61 @@ class AnimeDepthEngine:
             )
         else:
             bokeh_stack = sharp_stack
-            dof_bokeh_rgb = sharp_stack.composite_rgb()
+            dof_bokeh_rgb = sharp_stack.composite_rgb() if cfg.generate_diagnostics else clean_scene_rgb
         bokeh_ms = (time.perf_counter() - t_b) * 1000.0
 
-        # 8. Visual Diagnostic Panels (preview scaled to <= preview_max_dim)
-        sharp_comp = sharp_stack.composite_rgb()
-        p_max = max(256, int(cfg.preview_max_dim))
-        scale_p = min(1.0, float(p_max) / float(max(h, w)))
-        pw, ph = max(64, int(round(w * scale_p))), max(64, int(round(h * scale_p)))
-        sep = np.full((ph, 4, 3), 24, dtype=np.uint8)
+        # 8. Visual Diagnostic Panels (skipped in compact production mode to save CPU & RAM)
+        if cfg.generate_diagnostics:
+            sharp_comp = sharp_stack.composite_rgb()
+            p_max = max(256, int(cfg.preview_max_dim))
+            scale_p = min(1.0, float(p_max) / float(max(h, w)))
+            pw, ph = max(64, int(round(w * scale_p))), max(64, int(round(h * scale_p)))
+            sep = np.full((ph, 4, 3), 24, dtype=np.uint8)
 
-        def _rs(im: np.ndarray) -> np.ndarray:
-            return cv2.resize(im, (pw, ph), interpolation=cv2.INTER_AREA) if scale_p < 1.0 else im
+            def _rs(im: np.ndarray) -> np.ndarray:
+                return cv2.resize(im, (pw, ph), interpolation=cv2.INTER_AREA) if scale_p < 1.0 else im
 
-        cur_lbl = (
-            f"Anime Multiplane ({resolved_style}, Blur={cfg.blur_intensity:.2f})"
-            if cfg.enable_background_blur
-            else f"Anime Multiplane ({resolved_style}, Sharp Cel)"
-        )
-        rack_panel = np.concatenate(
-            [
-                self._annotate(_rs(sharp_comp), f"Sharp Cel Stack ({num_spatial} planes)"),
-                sep,
-                self._annotate(_rs(dof_bokeh_rgb), cur_lbl),
-            ],
-            axis=1,
-        )
+            cur_lbl = (
+                f"Anime Multiplane ({resolved_style}, Blur={cfg.blur_intensity:.2f})"
+                if cfg.enable_background_blur
+                else f"Anime Multiplane ({resolved_style}, Sharp Cel)"
+            )
+            rack_panel = np.concatenate(
+                [
+                    self._annotate(_rs(sharp_comp), f"Sharp Cel Stack ({num_spatial} planes)"),
+                    sep,
+                    self._annotate(_rs(dof_bokeh_rgb), cur_lbl),
+                ],
+                axis=1,
+            )
 
-        from poster_engine.lab.multilayer_webgl import render_multilayer_parallax_view
+            from poster_engine.lab.multilayer_webgl import render_multilayer_parallax_view
 
-        yaw = float(cfg.preview_yaw_deg)
-        pitch = float(cfg.preview_pitch_deg)
-        left_v = render_multilayer_parallax_view(
-            bokeh_stack, yaw_deg=-yaw, pitch_deg=pitch, max_shift_ratio=cfg.max_shift_ratio, preview_max_dim=p_max
-        )
-        mid_v = render_multilayer_parallax_view(
-            bokeh_stack, yaw_deg=0.0, pitch_deg=0.0, max_shift_ratio=cfg.max_shift_ratio, preview_max_dim=p_max
-        )
-        right_v = render_multilayer_parallax_view(
-            bokeh_stack, yaw_deg=+yaw, pitch_deg=pitch, max_shift_ratio=cfg.max_shift_ratio, preview_max_dim=p_max
-        )
-        p_sep = np.full((mid_v.shape[0], 4, 3), 24, dtype=np.uint8)
-        parallax_grid = np.concatenate(
-            [
-                self._annotate(left_v, f"Left (-{yaw:.0f} deg)"),
-                p_sep,
-                self._annotate(mid_v, "Center (0 deg)"),
-                p_sep,
-                self._annotate(right_v, f"Right (+{yaw:.0f} deg)"),
-            ],
-            axis=1,
-        )
+            yaw = float(cfg.preview_yaw_deg)
+            pitch = float(cfg.preview_pitch_deg)
+            left_v = render_multilayer_parallax_view(
+                bokeh_stack, yaw_deg=-yaw, pitch_deg=pitch, max_shift_ratio=cfg.max_shift_ratio, preview_max_dim=p_max
+            )
+            mid_v = render_multilayer_parallax_view(
+                bokeh_stack, yaw_deg=0.0, pitch_deg=0.0, max_shift_ratio=cfg.max_shift_ratio, preview_max_dim=p_max
+            )
+            right_v = render_multilayer_parallax_view(
+                bokeh_stack, yaw_deg=+yaw, pitch_deg=pitch, max_shift_ratio=cfg.max_shift_ratio, preview_max_dim=p_max
+            )
+            p_sep = np.full((mid_v.shape[0], 4, 3), 24, dtype=np.uint8)
+            parallax_grid = np.concatenate(
+                [
+                    self._annotate(left_v, f"Left (-{yaw:.0f} deg)"),
+                    p_sep,
+                    self._annotate(mid_v, "Center (0 deg)"),
+                    p_sep,
+                    self._annotate(right_v, f"Right (+{yaw:.0f} deg)"),
+                ],
+                axis=1,
+            )
+        else:
+            rack_panel = np.zeros((1, 1, 3), dtype=np.uint8)
+            parallax_grid = np.zeros((1, 1, 3), dtype=np.uint8)
 
         total_ms = (time.perf_counter() - started) * 1000.0
         metrics = {

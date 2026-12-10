@@ -19,3 +19,14 @@ Thumbs.db
 # Local secrets / API keys (never commit)
 .env
 .env.*
+
+# Frontend dependencies & build output
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
+
+# Workspace-local poster data, credentials, database and image caches
+/海报下载/
+/海报下载独立引擎/海报下载/
+/海报下载独立引擎/runtime/
+/海报下载独立引擎/outputs/

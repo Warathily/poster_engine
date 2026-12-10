@@ -943,9 +943,27 @@ class MovieTitleEngine:
         if not self.segmenter.has_specialist("textseg") or not self.segmenter.has_specialist("hiertext") or not self.segmenter.is_available():
             raise FileNotFoundError("缺少 Hi-SAM 主干或 TextSeg/HierText 权重；不回退旧引擎")
         regions, semantic = self.locator.locate(rgb)
-        regions, exclusions, alignment = self._align_regions(rgb, regions)
+        return self.extract_from_located(rgb, regions, semantic, started=started)
+
+    def extract_from_located(
+        self,
+        rgb: np.ndarray,
+        regions: list[TitleRegion],
+        semantic: dict[str, Any],
+        *,
+        started: Optional[float] = None,
+    ) -> TitleExtraction:
+        """Finish local OCR alignment, Hi-SAM segmentation, and ViTMatte using pre-located regions."""
+        t0 = started if started is not None else time.perf_counter()
+        if rgb.ndim != 3 or rgb.shape[2] != 3 or rgb.dtype != np.uint8:
+            raise ValueError("标题引擎要求 uint8 RGB 原图")
+        if not torch.cuda.is_available():
+            raise RuntimeError("固定配置要求 CUDA")
+        if not self.segmenter.has_specialist("textseg") or not self.segmenter.has_specialist("hiertext") or not self.segmenter.is_available():
+            raise FileNotFoundError("缺少 Hi-SAM 主干或 TextSeg/HierText 权重；不回退旧引擎")
+        aligned_regions, exclusions, alignment = self._align_regions(rgb, regions)
         return self._segment_and_matte_regions(
-            rgb, regions, exclusions, semantic=semantic, alignment=alignment, started=started
+            rgb, aligned_regions, exclusions, semantic=semantic, alignment=alignment, started=t0
         )
 
     def extract_from_guided_boxes(

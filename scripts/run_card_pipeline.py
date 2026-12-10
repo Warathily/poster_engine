@@ -59,6 +59,12 @@ def main() -> int:
     )
     parser.add_argument("--no-emblem-cutout", action="store_true", help="轨道 3 禁用前景图形提取，强制锁定单背景平面")
     parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
+    parser.add_argument(
+        "--max-working-side",
+        type=int,
+        default=2048,
+        help="超清原图工作边长上限（默认 2048，4K/5K 扫描件提速 2.5-4 倍；设 0 保留原始分辨率）",
+    )
     parser.add_argument("--depth-model", choices=("da3_small", "da2_small"), default="da3_small")
     parser.add_argument("--inpaint-backend", choices=("lama", "opencv_fast"), default="lama")
     parser.add_argument("--max-shift-ratio", type=float, default=None)
@@ -70,6 +76,11 @@ def main() -> int:
     parser.add_argument("--vision-max-calls", type=int, default=20)
     parser.add_argument("--vision-max-per-image", type=int, default=1)
     parser.add_argument("--no-cache", action="store_true", help="忽略已有缓存重新运行")
+    parser.add_argument(
+        "--include-diagnostics",
+        action="store_true",
+        help="打包附带质检预览图与中间底图（默认关闭，仅输出精简 3D 景深/视差资源包）",
+    )
     parser.add_argument("--no-zip", action="store_true", help="仅导出目录，不打包 ZIP")
     parser.add_argument("--output-dir", type=Path, default=None)
     args = parser.parse_args()
@@ -87,6 +98,7 @@ def main() -> int:
         anime_backdrop_style=args.anime_backdrop,
         graphic_enable_emblem_cutout=not args.no_emblem_cutout,
         device=args.device,
+        max_working_side=int(args.max_working_side),
         depth_model=args.depth_model,
         inpaint_backend=args.inpaint_backend,
         max_shift_ratio=args.max_shift_ratio,
@@ -97,6 +109,7 @@ def main() -> int:
         subject_vision_assist=args.vision_assist,
         vision_max_calls_per_image=int(args.vision_max_per_image),
         vision_max_batch_calls=int(args.vision_max_calls),
+        include_diagnostics=bool(args.include_diagnostics),
         export_zip=not args.no_zip,
         validate_export=True,
     )
@@ -120,27 +133,57 @@ def main() -> int:
             parser.error(f"分类 {args.category!r} 下未找到任何海报")
 
     summaries = []
-    for ref, out_dir in targets:
-        res = pipeline.run(ref, cfg=cfg, output_dir=out_dir, vision_budget=budget)
-        summaries.append(
-            {
-                "asset_id": res.asset_id,
-                "selected_track": res.route.selected_track,
-                "route_source": res.route.source,
-                "route_confidence": res.route.confidence,
-                "route_reason": res.route.reason,
-                "layer_count": len(res.layer_stack.layers),
-                "all_warp_locked": all(not ly.allow_depth_warp for ly in res.layer_stack.layers),
-                "has_foil_mask": res.manifest["masks"]["title_foil_mask"] is not None,
-                "has_rim_mask": res.manifest["masks"]["subject_rim_mask"] is not None,
-                "bundle_valid": res.bundle_valid,
-                "validation_errors": res.validation_errors,
-                "bundle_dir": str(res.bundle_dir),
-                "zip_path": str(res.zip_path) if res.zip_path else None,
-                "peak_vram_mb": res.metrics.get("pipeline_peak_vram_mb"),
-                "time_ms": res.metrics.get("pipeline_total_time_ms"),
-            }
-        )
+    if len(targets) > 1:
+        def _log_prog(stage: str, done: int, total: int, label: Optional[str]) -> None:
+            print(f"[Batch {done}/{total}] {stage}{f' · {label}' if label else ''}", flush=True)
+
+        batch_out = pipeline.run_batch(targets, cfg=cfg, vision_budget=budget, on_progress=_log_prog)
+        for item in batch_out:
+            res = item["result"]
+            if not item["ok"] or res is None:
+                summaries.append({"asset_id": item["asset_id"], "bundle_valid": False, "error": item["error"]})
+                continue
+            summaries.append(
+                {
+                    "asset_id": res.asset_id,
+                    "selected_track": res.route.selected_track,
+                    "route_source": res.route.source,
+                    "route_confidence": res.route.confidence,
+                    "route_reason": res.route.reason,
+                    "layer_count": len(res.layer_stack.layers),
+                    "all_warp_locked": all(not ly.allow_depth_warp for ly in res.layer_stack.layers),
+                    "has_foil_mask": res.manifest["masks"]["title_foil_mask"] is not None,
+                    "has_rim_mask": res.manifest["masks"]["subject_rim_mask"] is not None,
+                    "bundle_valid": res.bundle_valid,
+                    "validation_errors": res.validation_errors,
+                    "bundle_dir": str(res.bundle_dir),
+                    "zip_path": str(res.zip_path) if res.zip_path else None,
+                    "peak_vram_mb": res.metrics.get("pipeline_peak_vram_mb"),
+                    "time_ms": res.metrics.get("pipeline_total_time_ms"),
+                }
+            )
+    else:
+        for ref, out_dir in targets:
+            res = pipeline.run(ref, cfg=cfg, output_dir=out_dir, vision_budget=budget)
+            summaries.append(
+                {
+                    "asset_id": res.asset_id,
+                    "selected_track": res.route.selected_track,
+                    "route_source": res.route.source,
+                    "route_confidence": res.route.confidence,
+                    "route_reason": res.route.reason,
+                    "layer_count": len(res.layer_stack.layers),
+                    "all_warp_locked": all(not ly.allow_depth_warp for ly in res.layer_stack.layers),
+                    "has_foil_mask": res.manifest["masks"]["title_foil_mask"] is not None,
+                    "has_rim_mask": res.manifest["masks"]["subject_rim_mask"] is not None,
+                    "bundle_valid": res.bundle_valid,
+                    "validation_errors": res.validation_errors,
+                    "bundle_dir": str(res.bundle_dir),
+                    "zip_path": str(res.zip_path) if res.zip_path else None,
+                    "peak_vram_mb": res.metrics.get("pipeline_peak_vram_mb"),
+                    "time_ms": res.metrics.get("pipeline_total_time_ms"),
+                }
+            )
 
     print(
         json.dumps(

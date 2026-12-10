@@ -11,6 +11,8 @@ from poster_engine.typography.hisam_backend import _cosine_window_2d
 MATTE_MODEL = "hustvl/vitmatte-small-composition-1k"
 MATTE_REVISION = "6a58ad7646403c1df626fbd746900aec7361ea1d"
 
+_VITMATTE_CPU_POOL: dict[str, object] = {"model": None, "processor": None}
+
 
 class TitleBoundaryMatter:
     def __init__(self):
@@ -18,10 +20,16 @@ class TitleBoundaryMatter:
         self.processor = None
 
     def unload(self):
+        if self.model is not None:
+            try:
+                self.model.to("cpu")
+            except Exception:
+                pass
         self.model = None
         self.processor = None
         gc.collect()
-        torch.cuda.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     def predict(
         self,
@@ -69,10 +77,16 @@ class TitleBoundaryMatter:
         trimap = np.where(foreground, 255, np.where(outer, 128, 0)).astype(np.uint8)
 
         if self.model is None:
-            self.processor = VitMatteImageProcessor.from_pretrained(MATTE_MODEL, revision=MATTE_REVISION)
-            self.model = VitMatteForImageMatting.from_pretrained(
-                MATTE_MODEL, revision=MATTE_REVISION, dtype=torch.float16, use_kernels=False,
-            ).eval().to("cuda")
+            if _VITMATTE_CPU_POOL["model"] is not None and _VITMATTE_CPU_POOL["processor"] is not None:
+                self.processor = _VITMATTE_CPU_POOL["processor"]
+                self.model = _VITMATTE_CPU_POOL["model"].eval().to("cuda")
+            else:
+                self.processor = VitMatteImageProcessor.from_pretrained(MATTE_MODEL, revision=MATTE_REVISION)
+                self.model = VitMatteForImageMatting.from_pretrained(
+                    MATTE_MODEL, revision=MATTE_REVISION, dtype=torch.float16, use_kernels=False,
+                ).eval().to("cuda")
+                _VITMATTE_CPU_POOL["processor"] = self.processor
+                _VITMATTE_CPU_POOL["model"] = self.model
 
         ph, pw = trimap.shape
         size, stride = 1024, 832

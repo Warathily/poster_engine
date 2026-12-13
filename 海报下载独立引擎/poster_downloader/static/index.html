@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>海报拾光</title>
+  <link rel="icon" href="/logo.svg">
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">跳到主要内容</a>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#tasks">
+        <img src="/logo.svg" width="36" height="36" alt="">
+        <span><strong>海报拾光</strong><small><em>本地版</em></small></span>
+      </a>
+      <nav aria-label="主导航">
+        <span class="nav-pill" aria-hidden="true"></span>
+        <button data-page="tasks" class="active">首页 <span id="task-count">0</span></button>
+        <button data-page="library">海报库</button>
+        <button data-page="archive">档案陈列</button>
+        <button data-page="settings">软件设置</button>
+      </nav>
+    </div>
+  </header>
+  <div class="shell">
+    <main id="main" tabindex="-1"></main>
+  </div>
+  <div id="toast" role="status" aria-live="polite"></div>
+  <dialog id="detail-dialog" aria-labelledby="dialog-title">
+    <div id="dialog-content"></div>
+    <form method="dialog" class="dialog-footer"><button class="secondary">关闭</button></form>
+  </dialog>
+</body>
+</html>

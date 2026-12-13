@@ -1,0 +1,17 @@
+{
+  "name": "poster-harbor-desktop",
+  "productName": "海报拾光",
+  "version": "2.0.0",
+  "private": true,
+  "description": "简体中文优先的独立影视海报下载桌面工具",
+  "main": "desktop/main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "package:win": "node desktop/package.cjs",
+    "test:desktop": "node desktop/test-desktop.cjs"
+  },
+  "devDependencies": {
+    "electron": "45.7.0",
+    "playwright-core": "1.65.2"
+  }
+}

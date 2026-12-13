@@ -1,0 +1,10 @@
+/海报下载/
+/runtime/
+/outputs/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+
+/node_modules/
+/桌面版/

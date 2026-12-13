@@ -4,6 +4,14 @@
 
 仓库地址：https://github.com/Warathily/poster_engine
 
+## 独立海报下载引擎：`海报下载独立引擎/`（海报拾光 · Electron 桌面版）
+
+与闪卡解析渲染引擎完全分离的独立影视海报批量检索、简体中文优先筛选、构图去重与桌面浏览工具（不依赖 GPU，不导入 `poster_engine`）：
+
+- **核心能力**：对接 TMDB、Fanart.tv、Bangumi 与 DeepSeek OCR / 视觉模型；电影每部 / 剧集每季最多两张，严格按图片字形核查简体中文（无简体时回退原始语言，不混合补足），支持构图去重、待确认票券卡片、断点续传、双面翻面卡片、剧集卡包及三维档案陈列视图。
+- **桌面与网页双模式**：提供 Electron 45.7.0 桌面端（`desktop/`）与独立 Python 后台（`poster_downloader/`），默认数据目录限定在 `海报下载独立引擎/海报下载` 且通过 `.gitignore` 排除本机凭据与大体积运行时。
+- **详细文档与部署指南**：见 [海报下载独立引擎/README.md](海报下载独立引擎/README.md)、[功能边界与接口说明](海报下载独立引擎/poster_downloader/README.md) 与 [打包及验收记录](海报下载独立引擎/PACKAGING.md)。
+
 ## 极简前端界面：闪卡工坊 (`Poster Card Studio`，推荐新手使用)
 
 基于 React + Vite + Tailwind CSS + shadcn/ui（Radix UI）构建的极简前端，主页面仅保留**上传海报 → 生成 → 下载标准 `.zip` 资源包**，所有高级解析与分层参数均收纳在独立的**设置**页中并自动持久化：
@@ -97,7 +105,8 @@ G:\闪卡\
 │   ├── verify_lotr_v2.py          # 《指环王》Bad Case V2 专项验收
 │   └── run_v2_regression.py       # 30 张海报 V2 全量分阶段 GPU 回归评测
 ├── archives/                      # 版本化里程碑归档包与 SHA-256 清单
-└── outputs/                       # 派生资源包、评测结果与总览对比图
+├── outputs/                       # 派生资源包、评测结果与总览对比图
+└── 海报下载独立引擎/               # 独立影视海报批量下载与 Electron 桌面端（海报拾光）
 ```
 
 ## 快速运行（项目隔离环境）
